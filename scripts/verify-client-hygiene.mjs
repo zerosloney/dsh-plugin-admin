@@ -30,10 +30,29 @@
  * exposes no pure entry points; each pin names the exact expression a future
  * refactor must keep.
  *
+ * The last three pins are jsdom-driven instead (the bugs are VISIBLE, not
+ * silent — a source grep cannot see a disabled attribute or a toast kind):
+ * 13. The plugins-panel toggle is single-flight: a second click during the
+ *     in-flight setEnabled must not fire a second RPC (the busyRef discipline
+ *     the other mutating actions already follow), and the failing language
+ *     switch toasts as an error type with the message body — not the literal
+ *     "undefined" body the single-argument call produced.
+ * 14. The automation row buttons that carry REAL side effects (run-now,
+ *     trigger-test, both confirm deletes) are disabled while their section is
+ *     busy, so double clicks cannot double-inject sessions or double-dispatch.
+ * 15. The 命令 / 钩子 tabs answer a late RPC only while mounted: an unmount
+ *     during an in-flight load()/act() leaves the late resolution nothing to
+ *     write to (the same kit.alive discipline every other panel follows).
+ *
  * Run: node scripts/verify-client-hygiene.mjs
  */
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { JSDOM } from 'jsdom'
+import React from 'react'
+import { createRoot } from 'react-dom/client'
+import TestUtils from 'react-dom/test-utils'
+import { makeClientRequire } from './lib/harness-client.mjs'
 
 const read = (/** @type {string} */ rel) => readFileSync(new URL(`../src/client/${rel}`, import.meta.url), 'utf8')
 const panelFile = (/** @type {string} */ rel) => existsSync(new URL(`../src/client/${rel}`, import.meta.url))
@@ -237,4 +256,289 @@ check('12. the excision left no formatter debt: usage.js owns the two shared for
 })
 
 console.log(checks.join('\n'))
-console.log(`\nverify-client-hygiene OK: ${checks.length} source pins`)
+
+// ─── jsdom behaviour pins (13 / 14) ─────────────────────────────────────────
+// Same loading recipe as verify-automation-client.mjs: evaluate the built
+// entry bundle against a jsdom window, resolve the lazy panel chunk, mount
+// the real sections and drive their handlers with a scripted RPC layer.
+
+const dom = new JSDOM('<!doctype html><html><head></head><body></body></html>', { url: 'http://localhost/' })
+globalThis.window = dom.window
+globalThis.document = dom.window.document
+try { globalThis.navigator = dom.window.navigator } catch { /* navigator is read-only in some node versions; jsdom's own is used */ }
+globalThis.MutationObserver = dom.window.MutationObserver
+dom.window.React = React
+dom.window.localStorage.setItem('dsh-admin-lang', 'zh')
+
+const registrations = []
+globalThis.window.__ModuleLoader__ = { load: (registration) => registrations.push(registration) }
+new Function('window', readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8'))(globalThis.window)
+
+const clientExports = registrations[0].factory(makeClientRequire({ react: React, reactDom: { createRoot } }))
+const panels = await clientExports.loadPanels()
+
+const act = TestUtils.act
+const settle = () => new Promise((resolve) => setTimeout(resolve, 30))
+const propsOf = (el) => el[Object.keys(el).find((k) => k.startsWith('__reactProps$'))]
+/** Row-button handlers stopPropagation/preventDefault on the synthetic event. */
+const stubEvent = { stopPropagation() {}, preventDefault() {} }
+function clickButton(needle, scope) {
+  const btn = [...(scope || container).querySelectorAll('button')].find((b) => (b.textContent || '').includes(needle))
+  assert.ok(btn !== undefined, `button not found: ${needle}`)
+  act(() => { propsOf(btn).onClick(stubEvent) })
+  return btn
+}
+function invoke(btn) {
+  act(() => { propsOf(btn).onClick(stubEvent) })
+  return btn
+}
+
+/** One scripted RPC surface: handlers may return a promise the test resolves
+ * manually, which is what makes the in-flight window observable. */
+function makeRpc(handlers) {
+  const calls = {}
+  return {
+    calls,
+    call(method, args) {
+      calls[method] = (calls[method] || 0) + 1
+      const handler = handlers[method]
+      assert.ok(handler !== undefined, `unexpected rpc: ${method}`)
+      return Promise.resolve(handler(args || {}))
+    },
+  }
+}
+
+const container = document.createElement('div')
+document.body.appendChild(container)
+
+// 13. plugins panel: single-flight toggle + error-kind language toast.
+{
+  const root = createRoot(container)
+  let resolveSetEnabled = null
+  const rpc = makeRpc({
+    'pluginAdmin/list': () => ({ ok: true, value: { profileDir: 'C:/profile', plugins: [
+      { name: 'demo-pack', version: '1.0.0', removable: true, disablable: true, disabled: false },
+    ] } }),
+    'pluginAdmin/checkUpdates': () => ({ ok: true, value: { updates: [] } }),
+    'pluginAdmin/setEnabled': () => new Promise((resolve) => { resolveSetEnabled = resolve }),
+  })
+  act(() => { root.render(React.createElement(panels.PluginsSection, { call: (m, a) => rpc.call(m, a) })) })
+  await settle()
+
+  const toggleButton = () => [...container.querySelectorAll('button')].find((b) => (b.textContent || '').includes('停用'))
+  assert.ok(toggleButton() !== undefined, 'the disablable card renders its ⏸ 停用 toggle')
+  act(() => { propsOf(toggleButton()).onClick(stubEvent) })
+  await settle()
+  assert.equal(rpc.calls['pluginAdmin/setEnabled'], 1, 'the first toggle fires exactly one setEnabled')
+  assert.equal(toggleButton().disabled, true, 'the toggle is disabled while the RPC is in flight')
+  // The stale-closure path: the pre-busy render's handler must hit the ref
+  // guard, not fire a second RPC behind the disabled button's back.
+  const staleHandler = propsOf(toggleButton()).onClick
+  act(() => { staleHandler(stubEvent) })
+  assert.equal(rpc.calls['pluginAdmin/setEnabled'], 1, 'a second click during the flight does NOT fire a second RPC')
+  resolveSetEnabled({ ok: true, value: { state: 'absent', rows: 2, profileDir: 'C:/profile', plugins: [
+    { name: 'demo-pack', version: '1.0.0', removable: true, disablable: true, disabled: false },
+  ] } })
+  await settle()
+  assert.equal(toggleButton().disabled, false, 'the toggle re-enables after the RPC settles')
+  console.log('  ok  13a. plugins toggle is single-flight (one RPC per action, busyRef guard)')
+
+  // 13b. the failing language switch toasts as an ERROR with the message body
+  // (the single-argument call rendered the literal body "undefined" and put
+  // the whole message into the class name instead).
+  const langSelect = [...container.querySelectorAll('select')].find((s) => [...s.options].some((o) => o.value === 'en'))
+  assert.ok(langSelect !== undefined, 'the language switch select renders')
+  act(() => { propsOf(langSelect).onChange({ target: { value: 'en' } }) })
+  const toast = document.querySelector('.dsh-admin-toast')
+  assert.ok(toast !== null, 'a toast appears for the rejected switch')
+  assert.ok(toast.className.includes('error'), `the toast is the error kind (got class "${toast.className}")`)
+  assert.ok(toast.textContent.includes('宿主没有接受这次语言切换'), 'the toast carries the message body')
+  assert.ok(!toast.textContent.includes('undefined'), 'the toast body is not the literal "undefined"')
+  console.log('  ok  13b. rejected language switch toasts as an error with its message body')
+  act(() => { root.unmount() })
+  container.innerHTML = ''
+}
+
+// 14. automation rows: the side-effect buttons disable while their section is
+// busy. runNow/testRule really inject into sessions; the confirm deletes really
+// remove tasks/rules — a double click must not double-fire them.
+{
+  const root = createRoot(container)
+  const future = Date.now() + 3_600_000
+  const task = { id: 'task-1', enabled: true, cron: '0 8 * * *', nextRun: future, nextRunISO: new Date(future).toISOString(), action: { mode: 'steer', sessionId: 'sess-1', steer: false }, promptTemplate: '', targetOnline: true }
+  const rule = { id: 'rule-1', enabled: true, event: 'session.start', action: { mode: 'steer', sessionId: 'sess-1', steer: false }, promptTemplate: '' }
+  let resolveCron = null
+  let resolveWebhook = null
+  const rpc = makeRpc({
+    'cronAdmin/list': () => ({ ok: true, value: { tasks: [task], history: [], storagePath: 'E:/tmp/cron.json' } }),
+    'webhookAdmin/list': () => ({ ok: true, value: { rules: [rule], history: [], presets: [{ id: 'cordis', name: 'cordis' }], permissionPresetNames: ['workspace-write'], storagePath: 'E:/tmp/hook.json', runtimeMounted: true, runtimePackageInstalled: true, endpointOnline: false } }),
+    'cronAdmin/remove': () => new Promise((resolve) => { resolveCron = resolve }),
+    'cronAdmin/runNow': () => new Promise((resolve) => { resolveCron = resolve }),
+    'webhookAdmin/deleteRule': () => new Promise((resolve) => { resolveWebhook = resolve }),
+    'webhookAdmin/testRule': () => new Promise((resolve) => { resolveWebhook = resolve }),
+  })
+  act(() => { root.render(React.createElement(panels.AutomationSection, { call: (m, a) => rpc.call(m, a) })) })
+  await settle()
+
+  const byText = (needle) => [...container.querySelectorAll('button')].find((b) => (b.textContent || '').includes(needle))
+  const dangerSolid = () => [...container.querySelectorAll('button')].find((b) => (b.className || '').includes('danger-solid'))
+
+  // cron tab: run-now and the confirm delete share the cron section's busy —
+  // while one is in flight, the other must be disabled (the confirm bar stays
+  // mounted with its delete armed while a DIFFERENT action is running; the
+  // delete's own click unmounts it by clearing confirmId).
+  clickButton('删除') // arm the row confirm
+  assert.ok(dangerSolid() !== undefined, 'the cron confirm bar renders')
+  invoke(byText('▶ 立即触发'))
+  await settle()
+  assert.equal(rpc.calls['cronAdmin/runNow'], 1, 'one runNow RPC')
+  assert.equal(byText('▶ 立即触发').disabled, true, 'cron run-now is disabled while its RPC is in flight')
+  assert.equal(dangerSolid().disabled, true, 'cron confirm delete is disabled while the section is busy')
+  resolveCron({ ok: true, value: {} })
+  await settle()
+  assert.equal(byText('▶ 立即触发').disabled, false, 'cron run-now re-enables after the RPC')
+
+  act(() => { propsOf(dangerSolid()).onClick(stubEvent) })
+  await settle()
+  assert.equal(rpc.calls['cronAdmin/remove'], 1, 'one deleteTask RPC')
+  assert.equal(byText('▶ 立即触发').disabled, true, 'cron run-now is disabled while the delete is in flight')
+  resolveCron({ ok: true, value: { tasks: [task], history: [] } })
+  await settle()
+
+  // webhook tab: test-trigger and the confirm delete share the webhook busy.
+  clickButton('Webhook')
+  await settle()
+  clickButton('删除') // arm the row confirm
+  assert.ok(dangerSolid() !== undefined, 'the webhook confirm bar renders')
+  invoke(byText('🧪 触发测试'))
+  await settle()
+  assert.equal(rpc.calls['webhookAdmin/testRule'], 1, 'one testRule RPC')
+  assert.equal(byText('🧪 触发测试').disabled, true, 'webhook trigger-test is disabled while its RPC is in flight')
+  assert.equal(dangerSolid().disabled, true, 'webhook confirm delete is disabled while the section is busy')
+  resolveWebhook({ ok: true, value: {} })
+  await settle()
+  assert.equal(byText('🧪 触发测试').disabled, false, 'webhook trigger-test re-enables after the RPC')
+
+  act(() => { propsOf(dangerSolid()).onClick(stubEvent) })
+  await settle()
+  assert.equal(rpc.calls['webhookAdmin/deleteRule'], 1, 'one deleteRule RPC')
+  assert.equal(byText('🧪 触发测试').disabled, true, 'webhook trigger-test is disabled while the delete is in flight')
+  resolveWebhook({ ok: true, value: { rules: [rule], history: [] } })
+  await settle()
+  console.log('  ok  14. automation side-effect row buttons disable while their section is busy')
+  act(() => { root.unmount() })
+  container.remove()
+}
+
+// 15. the 命令 / 钩子 tabs answer a late RPC only while mounted — the same
+// kit.alive unmount discipline every kit-era panel follows. React 18 makes a
+// post-unmount setState a silent no-op, which would hide a lost guard, so the
+// probes COUNT READS instead: an unguarded late path unwraps the envelope /
+// formats the error, touching the poisoned accessor; a guarded path drops the
+// answer untouched and nothing observable happens.
+{
+  document.body.appendChild(container) // case 14 detached it
+  /** Row switches carry no text; find them by accessible name. */
+  const byAria = (/** @type {string} */ needle) => [...container.querySelectorAll('button')].find((b) => (b.getAttribute('aria-label') || '').includes(needle))
+  /** An RPC envelope whose `.ok` read is instrumented — only unwrap reads it. */
+  const countingEnvelope = (/** @type {any} */ value) => {
+    let okReads = 0
+    return { envelope: { get ok() { okReads += 1; return true }, value }, reads: () => okReads }
+  }
+  /** An error whose `message` read is instrumented — only messageOf reads it. */
+  const countingError = () => {
+    let reads = 0
+    const e = new Error('boom')
+    Object.defineProperty(e, 'message', { get() { reads += 1; return 'boom' } })
+    return { error: e, reads: () => reads }
+  }
+  const assertDropped = (/** @type {() => number} */ reads, /** @type {string} */ what) => {
+    assert.equal(reads(), 0, `the late ${what} is dropped unread after unmount`)
+    assert.equal(container.textContent, '', `the late ${what} leaves nothing in the DOM`)
+  }
+
+  // 15a. commands load(): the list answer lands after unmount.
+  {
+    const root = createRoot(container)
+    let resolveList = null
+    const rpc = makeRpc({ 'commandHookAdmin/listCommands': () => new Promise((resolve) => { resolveList = resolve }) })
+    act(() => { root.render(React.createElement(panels.ChCommandsSection, { call: (m, a) => rpc.call(m, a) })) })
+    await settle()
+    assert.equal(rpc.calls['commandHookAdmin/listCommands'], 1, 'mount fires exactly one listCommands, still in flight')
+    act(() => { root.unmount() })
+    const probe = countingEnvelope({ commands: [], commandsDir: 'E:/tmp/commands' })
+    resolveList(probe.envelope)
+    await settle()
+    assertDropped(probe.reads, 'commands list answer')
+    console.log('  ok  15a. commands tab drops a late list answer after unmount')
+  }
+
+  // 15b. commands act(): while ALIVE the same envelope renders (control), then
+  // a toggle's saveCommand answer lands after unmount.
+  {
+    const root = createRoot(container)
+    let resolveList = null
+    let resolveSave = null
+    const rpc = makeRpc({
+      'commandHookAdmin/listCommands': () => new Promise((resolve) => { resolveList = resolve }),
+      'commandHookAdmin/saveCommand': () => new Promise((resolve) => { resolveSave = resolve }),
+    })
+    act(() => { root.render(React.createElement(panels.ChCommandsSection, { call: (m, a) => rpc.call(m, a) })) })
+    resolveList({ ok: true, value: { commands: [{ name: 'late-command', description: '', inputHint: '', prompt: 'x', enabled: true }], commandsDir: 'E:/tmp/commands' } })
+    await settle()
+    assert.ok([...container.querySelectorAll('span.name')].some((n) => (n.textContent || '').includes('/late-command')), 'control: while mounted the same envelope renders')
+    const toggle = byAria('停用命令 /late-command')
+    assert.ok(toggle !== undefined, 'the command row renders its enabled switch')
+    invoke(toggle)
+    assert.equal(rpc.calls['commandHookAdmin/saveCommand'], 1, 'the toggle fires exactly one saveCommand, still in flight')
+    act(() => { root.unmount() })
+    const probe = countingEnvelope({ commands: [] })
+    resolveSave(probe.envelope)
+    await settle()
+    assertDropped(probe.reads, 'commands act answer')
+    console.log('  ok  15b. commands tab drops a late act answer after unmount')
+  }
+
+  // 15c. hooks load(): rejection path — a late FAILURE must not reach the dead
+  // tab either; the instrumented message read is the unguarded-catch tripwire.
+  {
+    const root = createRoot(container)
+    let rejectList = null
+    const rpc = makeRpc({ 'commandHookAdmin/listHooks': () => new Promise((_resolve, reject) => { rejectList = reject }) })
+    act(() => { root.render(React.createElement(panels.ChHooksSection, { call: (m, a) => rpc.call(m, a) })) })
+    await settle()
+    assert.equal(rpc.calls['commandHookAdmin/listHooks'], 1, 'mount fires exactly one listHooks, still in flight')
+    act(() => { root.unmount() })
+    const probe = countingError()
+    rejectList(probe.error)
+    await settle()
+    assertDropped(probe.reads, 'hooks list failure')
+    console.log('  ok  15c. hooks tab drops a late list failure after unmount')
+  }
+
+  // 15d. hooks act(): the toggle's setHookEnabled answer lands after unmount.
+  {
+    const root = createRoot(container)
+    let resolveList = null
+    let resolveSave = null
+    const rpc = makeRpc({
+      'commandHookAdmin/listHooks': () => new Promise((resolve) => { resolveList = resolve }),
+      'commandHookAdmin/setHookEnabled': () => new Promise((resolve) => { resolveSave = resolve }),
+    })
+    act(() => { root.render(React.createElement(panels.ChHooksSection, { call: (m, a) => rpc.call(m, a) })) })
+    resolveList({ ok: true, value: { hooks: [{ id: 'hook-1', event: 'SessionStart', command: 'echo hi', matcher: '', timeoutSec: null, enabled: true }], hooksPath: 'hooks.json' } })
+    await settle()
+    const toggle = byAria('停用钩子 SessionStart')
+    assert.ok(toggle !== undefined, 'the hook row renders its enabled switch')
+    invoke(toggle)
+    assert.equal(rpc.calls['commandHookAdmin/setHookEnabled'], 1, 'the toggle fires exactly one setHookEnabled, still in flight')
+    act(() => { root.unmount() })
+    const probe = countingEnvelope({ hooks: [] })
+    resolveSave(probe.envelope)
+    await settle()
+    assertDropped(probe.reads, 'hooks act answer')
+    console.log('  ok  15d. hooks tab drops a late act answer after unmount')
+  }
+}
+
+console.log(`\nverify-client-hygiene OK: ${checks.length} source pins + 7 jsdom behaviour pins`)

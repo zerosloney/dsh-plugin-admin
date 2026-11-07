@@ -430,37 +430,55 @@ function downloadTextFile(filename, text) {
 /* ========================================================================== */
 
 // The settings dialog's nav paints one generic gear for every section id it
-// doesn't know (ui-settings-general's navIcon() hardcodes four official ids
-// and falls back to IconSettingsOutline16), so this plugin's pages would all
-// read as the same icon. The slot contract carries no icon field, so — same
-// posture as the sidebar menu injection — we re-paint the nav row glyphs in
-// the DOM: one distinct 16×16 outline icon per page, sharing the official
-// stroke language (currentColor, 1.3 stroke, round caps/joins) so they sit
-// naturally next to the stock icons.
+// doesn't know (SettingsRoot's navIcon() hardcodes the official ids and falls
+// back to a settings outline), so this plugin's pages would all read as the
+// same icon. dsh 0.2.2-alpha.3 (PR #7624) added the first-class extension
+// point this file used to lack — the inline list slot `settings.section.icon`
+// (ui-settings/contract/slots.ts:65; registration id = section id, unmatched
+// ids never render), rendered by SettingsRoot.tsx:92 inside the row's icon
+// seat with the stock navIcon(id) as fallback. Hosts since then get the
+// entries; the DOM repaint below is the fallback for older shells.
 //
-// The nav row exposes only the label span (no section id / data attribute),
-// so the label IS the key — which is why this plugin must never register a
-// label the shell already uses: a shared key would repaint that official
-// row's own icon too. (The preset page that motivated the rule is gone: the
-// shell's own `ui-agent-preset` section already manages the preset roster,
-// so a second page for it was pure duplication.)
+// One template per nav LABEL, shared by both paths: the slot entries resolve
+// their id back to a label through the section spec's label(), the DOM path
+// reads the rendered text. The nav row exposes no section id attribute on old
+// shells, so there the label IS the key — which is why this plugin must never
+// register a label the shell already uses: a shared key would repaint that
+// official row's own icon too. (The preset page that motivated the rule is
+// gone: the shell's own `ui-agent-preset` section already manages the preset
+// roster, so a second page for it was pure duplication.)
+//
+// The key set is the plugin-owned NAV ROWS only — the two standalone sections
+// plus the four tab ids, which become nav rows only on the B-6 fallback host
+// (no Plugins section; see SLOT_SPECS below). '工作流' was dropped: it is a
+// plugins-page TAB, never a settings nav row, so its key could never match.
 //
 // Labels carry no emoji either: the injected svg is the row's only glyph, so an
 // emoji prefix in the text would paint a second, unrelated one beside it.
 //
-/** Keyed by the zh-CN label (post-i18nSource) — indexed by DOM text, so the
- * Record view is the honest model, like I18N_EN. Only these plugin-owned labels
- * are ever touched: a label outside this table is left exactly as the shell
- * painted it, which is what keeps the DOM patch below scoped to our own rows. */
+/** Keyed by the zh-CN label (post-i18nSource) — indexed by DOM text on the
+ * DOM path, so the Record view is the honest model, like I18N_EN. Only these
+ * plugin-owned labels are ever touched: a label outside this table is left
+ * exactly as the shell painted it, which is what keeps the DOM patch scoped
+ * to our own rows. */
 /** @type {Record<string, string>} */
 var SETTINGS_NAV_ICONS = {
-  'MCP服务器': '<rect x="2.25" y="2.25" width="11.5" height="4.75" rx="1.2"/><rect x="2.25" y="9" width="11.5" height="4.75" rx="1.2"/><circle cx="5" cy="4.62" r="0.95" fill="currentColor" stroke="none"/><circle cx="5" cy="11.38" r="0.95" fill="currentColor" stroke="none"/>',
   '用量仪表盘': '<path d="M3.5 13V8.5"/><path d="M8 13V3"/><path d="M12.5 13V6"/>',
   '自动化': '<circle cx="8" cy="8" r="5.6"/><path d="M9.2 4.8L6.7 8.6h2.3l-2 3.3"/>',
-  '工作流': '<circle cx="4" cy="4" r="1.8"/><circle cx="4" cy="12" r="1.8"/><circle cx="12" cy="8" r="1.8"/><path d="M5.8 4h2.4a2 2 0 0 1 2 2v.4M5.8 12h2.4a2 2 0 0 0 2-2v-.4"/>',
+  '扩展插件': '<path d="M6 2.25v3.25"/><path d="M10 2.25v3.25"/><path d="M4.25 5.5h7.5v2.25a3.75 3.75 0 0 1-7.5 0V5.5z"/><path d="M8 11.5v2.25"/>',
+  'MCP服务器': '<rect x="2.25" y="2.25" width="11.5" height="4.75" rx="1.2"/><rect x="2.25" y="9" width="11.5" height="4.75" rx="1.2"/><circle cx="5" cy="4.62" r="0.95" fill="currentColor" stroke="none"/><circle cx="5" cy="11.38" r="0.95" fill="currentColor" stroke="none"/>',
+  '命令': '<path d="M3 4.6l3.4 3.4L3 11.4"/><path d="M8.6 11.4h4.4"/>',
+  '钩子': '<path d="M11 2.5v6a3 3 0 0 1-6 0V6.5"/><path d="M3.5 5L5 6.5 6.5 5"/>',
 }
 
 var SETTINGS_NAV_ICON_MARK = 'data-dsh-admin-nav-icon'
+
+/** The first-class nav-icon slot (dsh 0.2.2-alpha.3+, PR #7624). A list slot
+ * with `inline: true`; the registration id MUST equal the target section's id
+ * and unmatched ids never render (ui-settings/contract/slots.ts:60-65), which
+ * is why the tab ids are safe to register unconditionally — they only match a
+ * nav row once the B-6 fallback demoted that page onto `settings.section`. */
+var SETTINGS_ICON_SLOT = 'settings.section.icon'
 
 // Anti-stacking guards for the two body-level observers below. Their disposers
 // only run through ctx.effect teardown; a host hot-reload that re-runs apply()
@@ -499,16 +517,16 @@ function buildNavIconSvg(label, template) {
  * The stock gear svg keeps its css class — the replacement inherits it, so
  * geometry and alignment ride the shell's own stylesheet.
  *
- * WHY DOM SURGERY: upstream has no extension point for a section's nav glyph.
- * The shell's nav column calls its own closed `navIcon(id)` (ui-settings-general
- * /src/client/SettingsRoot.tsx:35-42: account/models/agent-presets/plugins/
- * archived-sessions, everything else gets the gear), and the slot that mounts
- * the rows carries no icon option — 'settings.section' is declared as
- * `{ kind: 'list'; scope: 'root'; owner: SettingsSectionOwnerProps }`
- * (ui-settings/src/client/contract/slots.ts:57) and its documented register
- * options are `id` / `order` / `label` only (same file :58-65). A third-party
- * section id therefore can never get its own glyph through the contract.
- * 上游无扩展点，只能 DOM 补画。
+ * WHY DOM SURGERY (still, for old shells): upstream HAD no extension point for
+ * a section's nav glyph until 0.2.2-alpha.3 (PR #7624), which added the
+ * `settings.section.icon` slot — and the same PR made the nav row's FIRST span
+ * the icon container, moving the label to the second span. On that shape
+ * `row.querySelector('span')` reads the icon container, its text never matches
+ * the table, and every repaint is a no-op — which is exactly why this path is
+ * now a FALLBACK installed only when the host does not declare the icon slot
+ * (see the icon-path decision next to SLOT_SPECS). The pre-#7624 shape (svg
+ * first child, label span right after) is what this function still targets,
+ * and on it `querySelector('span')` is the label again.
  * @returns a disposer that disconnects the observer.
  */
 function setupSettingsNavIcons() {
@@ -557,6 +575,38 @@ function setupSettingsNavIcons() {
   return function () {
     observer.disconnect()
     if (activeNavIconObserver === observer) activeNavIconObserver = null
+  }
+}
+
+/**
+ * One `settings.section.icon` entry component. The shell renders the entry
+ * with `only: row.id` and owner props `{ size, active }` (SettingsRoot.tsx:92;
+ * contract type SettingsSectionIconOwnerProps) — the props carry no identity,
+ * so each entry bakes in exactly ONE template, like the upstream spec builds
+ * one contribution per id. The svg mirrors buildNavIconSvg's stroke language
+ * (currentColor, 1.3, round) so slot-painted and DOM-painted glyphs are alike.
+ * The template string rides `dangerouslySetInnerHTML` so the DOM-path table
+ * stays the single svg source.
+ * @param {string} template - the svg inner markup from SETTINGS_NAV_ICONS.
+ * @returns a function component.
+ */
+function settingsSectionIconEntry(template) {
+  /** @param {{ size?: number } | undefined} props - the owner props. */
+  return function SectionNavIcon(props) {
+    var size = props && typeof props.size === 'number' && props.size > 0 ? props.size : 16
+    return createElement('svg', {
+      viewBox: '0 0 16 16',
+      width: size,
+      height: size,
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.3,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': 'true',
+      focusable: 'false',
+      dangerouslySetInnerHTML: { __html: template },
+    })
   }
 }
 
@@ -1045,10 +1095,10 @@ function apply(ctx) {
   }
   var disposeSidebar = ctx.effect(function () { return setupSessionMenuItems(ctx, call, reconcileSessionList) })
 
-  // Settings-nav icon identity: repaint the four plugin pages' nav rows with
-  // distinct per-page icons (the shell paints one generic gear for unknown
-  // section ids). Observer lives for the page lifetime like the menu one.
-  ctx.effect(function () { return setupSettingsNavIcons() })
+  // Settings-nav icon identity: the dual-path decision (first-class
+  // settings.section.icon entries on hosts that declare it, the label-keyed
+  // DOM repaint otherwise) lives with the slot planner below — it needs the
+  // declaration probe and SLOT_SPECS, both defined further down in apply().
 
   // The Workspace row menu is the ONE native menu ui-workspace hardcodes
   // (rename + delete) with no slot to register into, so「打开工作目录」rides the
@@ -1278,6 +1328,139 @@ function apply(ctx) {
     try { return ctx.slots.spec(name) !== undefined } catch (error) { return null }
   }
 
+  // ── Settings-nav icon identity, dual path (P2-8) ─────────────────────────
+  // SettingsRoot.tsx:88-94 (0.2.2-alpha.3+) renders each nav row's glyph from
+  // the `settings.section.icon` slot (registration id = section id) and keeps
+  // navIcon(id) as the seat's fallback; the same PR made the row's first span
+  // the icon CONTAINER, so the label-scraper repaint stopped matching anything
+  // on that shape and silently idled. The decision below is the same posture
+  // as the B-6 planner: read what is declared RIGHT NOW, revise on the
+  // declaration event.
+  //
+  //   icon slot declared            → first-class entries (the DOM path is a
+  //                                   no-op there anyway — first span holds no
+  //                                   label text — so it must NOT be installed);
+  //   section declared, icon not    → pre-icon-slot host: the two slots come
+  //                                   from ONE children table (ui-settings-
+  //                                   general/src/client/index.ts:243), so a
+  //                                   declared section without the icon slot is
+  //                                   an OLD dialog, not an un-booted one → DOM
+  //                                   repaint;
+  //   nothing declared yet          → wait (the subscription decides on the
+  //                                   declaration event);
+  //   no spec probe at all          → unobservable (harnesses, degraded
+  //                                   mounts): keep today's DOM-path behaviour.
+  /** The live path: 'slot' | 'dom' | null (undetermined — wait for a
+   * declaration event). Explicit type: the closures below assign it across
+   * branches, so checkJs's evolving-any inference cannot pin it down. */
+  /** @type {'slot' | 'dom' | null} */
+  var iconPath = null
+  /** @type {(() => void) | null} */
+  var iconDomDisposer = null
+  /** @type {Record<string, (() => void)|undefined>} */
+  var iconInjectDisposers = {}
+  /** @type {Record<string, (() => void)|undefined>} */
+  var iconRegisterDisposers = {}
+
+  /** The svg template for one section spec, looked up through the same label
+   * table the DOM repaint uses (i18nSource maps a translated label back to its
+   * zh key, so the lookup is locale-stable).
+   * @param {Record<string, any>} spec - one SLOT_SPECS entry.
+   * @returns {string|undefined} */
+  var iconTemplateFor = function (spec) {
+    var label = typeof spec.options.label === 'function' ? spec.options.label() : ''
+    return SETTINGS_NAV_ICONS[i18nSource(label)]
+  }
+
+  /** Drop the icon-slot entries (inject subscription + registered entries). */
+  var uninstallIconEntries = function () {
+    for (var id in iconInjectDisposers) {
+      var uninject = iconInjectDisposers[id]
+      iconInjectDisposers[id] = undefined
+      if (uninject !== undefined) { try { uninject() } catch (error) { /* the fiber owns teardown too */ } }
+    }
+    for (var rid in iconRegisterDisposers) {
+      var dispose = iconRegisterDisposers[rid]
+      iconRegisterDisposers[rid] = undefined
+      if (dispose !== undefined) { try { dispose() } catch (error) { /* the fiber owns teardown too */ } }
+    }
+  }
+
+  /** Switch the live icon path, tearing down whichever was running. */
+  /** @param {'slot' | 'dom'} next */
+  var setIconPath = function (next) {
+    if (iconPath === next) return
+    uninstallIconEntries()
+    if (iconDomDisposer !== null) {
+      iconDomDisposer()
+      iconDomDisposer = null
+    }
+    iconPath = next
+    if (next === 'dom') {
+      iconDomDisposer = setupSettingsNavIcons()
+      return
+    }
+    // 'slot': one inject+register pair per plugin-owned section id — the
+    // installOn shape (the inject parks on a not-yet-declared slot) with the
+    // register throw (undeclared slot / duplicate id / kind mismatch,
+    // ui-slots/src/index.ts:1207,1249) caught per entry so one collision
+    // degrades to the DOM repaint instead of taking the siblings down.
+    for (var i = 0; i < SLOT_SPECS.length; i += 1) {
+      var spec = SLOT_SPECS[i]
+      if (spec.slot !== TAB_SLOT && spec.slot !== SECTION_SLOT) continue
+      mountIconEntry(spec)
+    }
+  }
+
+  /** @param {Record<string, any>} spec - one SLOT_SPECS entry. */
+  var mountIconEntry = function (spec) {
+    var id = spec.options.id
+    iconInjectDisposers[id] = ctx.slots.inject(SETTINGS_ICON_SLOT, function () {
+      if (iconPath !== 'slot') return function () {}
+      var template = iconTemplateFor(spec)
+      if (template === undefined) return function () {}
+      try {
+        var dispose = ctx.slots.register({ name: SETTINGS_ICON_SLOT, id: id }, settingsSectionIconEntry(template))
+        iconRegisterDisposers[id] = dispose
+        return dispose
+      } catch (error) {
+        warnLine('plugin-admin: ' + SETTINGS_ICON_SLOT + ' registration failed for "' + id + '" ('
+          + messageOf(error) + '); falling back to the DOM repaint')
+        // Deferred so the failing inject callback returns before its own
+        // teardown runs (disposal from inside its own declaration event is not
+        // a shape the fiber model is exercised against).
+        setTimeout(function () {
+          if (!slotDisposed && iconPath === 'slot') setIconPath('dom')
+        }, 0)
+        return function () {}
+      }
+    })
+  }
+
+  /** Decide the icon path from what is declared right now; a live path is
+   * never revised (a declared icon slot stays declared, and an old dialog
+   * never grows one). */
+  var decideIconPath = function () {
+    if (slotDisposed || iconPath !== null) return
+    var iconDeclared = slotDeclared(SETTINGS_ICON_SLOT)
+    if (iconDeclared === true) { setIconPath('slot'); return }
+    if (iconDeclared === null) { setIconPath('dom'); return }
+    if (slotDeclared(SECTION_SLOT) === true) setIconPath('dom')
+    // else: the settings feature has not booted yet — wait for its event.
+  }
+
+  ctx.effect(function () {
+    decideIconPath()
+    return function () {
+      iconPath = null
+      uninstallIconEntries()
+      if (iconDomDisposer !== null) {
+        iconDomDisposer()
+        iconDomDisposer = null
+      }
+    }
+  }, 'plugin-admin: settings nav icons')
+
   /** @param {string} panel */
   var noteSlotFallback = function (panel) {
     warnLine('plugin-admin: ' + TAB_SLOT + ' is not declared by this shell; panel "'
@@ -1409,6 +1592,13 @@ function apply(ctx) {
     // Promotion: a late Plugins section wins over the fallback, and a Plugins
     // section that disappears demotes the pages back to `settings.section`.
     try { plannerDisposers.push(ctx.slots.subscribe(TAB_SLOT, replanTabPanels)) } catch (error) { /* probe-only */ }
+
+    // Icon-path decision (see the block next to slotDeclared): at apply time
+    // the settings feature may not have declared yet on EITHER host shape, so
+    // the decision waits for these events. decideIconPath ignores later events
+    // once a path is live.
+    try { plannerDisposers.push(ctx.slots.subscribe(SECTION_SLOT, decideIconPath)) } catch (error) { /* probe-only */ }
+    try { plannerDisposers.push(ctx.slots.subscribe(SETTINGS_ICON_SLOT, decideIconPath)) } catch (error) { /* probe-only */ }
 
     // Coverage follow-up (v1.30.1). These four keys are exactly the slots the
     // probes read (COVERAGE_SLOT_KEYS in native-coverage.js derives them from the

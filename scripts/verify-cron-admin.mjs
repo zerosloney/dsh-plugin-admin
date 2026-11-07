@@ -7,6 +7,9 @@
  * - nextOccurrence: minute rollover, day/month/hour/minute backfill,
  *   dom/dow POSIX OR-when-both-restricted semantics, impossible-expression
  *   null (Feb 31), leap-year Feb 29.
+ * - DST fall-back (ARCHITECTURE 的接受偏差)：在合成时区上走 `open` 注入缝，
+ *   断言回拨小时每个本地墙钟分钟恰出现一次、零 epoch 重复——本机时区固定
+ *   偏移且 Windows Node 忽略 TZ，真实时区做不了。
  *
  * Service (applyCronAdmin against a fake ctx + temp DSH_HOME):
  * - upsert/list round-trip; invalid cron and duplicate id rejected
@@ -184,6 +187,107 @@ check('nextOccurrence finds Feb 29 in a leap year', () => {
 })
 
 /* ========================================================================== */
+/*       DST fall-back: repeated wall-clock minutes fire exactly once         */
+/* ========================================================================== */
+
+// ARCHITECTURE 声明的接受偏差：秋令时回拨日「重复的墙钟分钟只投一次」（POSIX
+// cron 按 epoch 分钟投两次）。性质落在 nextOccurrence 的本地墙钟推进（对本地
+// 字段 setMinutes(+1)）上，而验证它需要一个真的有回拨转变的时区——本机时区是
+// 固定偏移、Windows Node 又忽略 TZ，所以走 nextOccurrence 的 `open` 注入缝：
+// 一个合成时区上的 Date 本地字段 API 替身。替身复刻 V8 的规范化语义：落在
+// 不存在的墙钟时间（gap）上前移越过转变；歧义墙钟时间取转变前的时刻。
+
+/** A minimal Date stand-in over one synthetic zone: a real Date used in UTC
+ *  space provides the wall-clock fields, and the zone's offset table converts
+ *  them back to epochs with V8's gap/overlap rules. */
+class ZoneDate {
+  /** @param {number} ms @param {{ offsetAt(ms: number): number, toEpoch(wallMs: number): number }} zone */
+  constructor(ms, zone) { this.ms = ms; this.zone = zone }
+  /** A real Date whose UTC fields ARE this moment's local wall-clock fields. */
+  _shadow() { return new Date(this.ms + this.zone.offsetAt(this.ms)) }
+  /** @param {Date} shadow */
+  _commit(shadow) {
+    this.ms = this.zone.toEpoch(Date.UTC(
+      shadow.getUTCFullYear(), shadow.getUTCMonth(), shadow.getUTCDate(),
+      shadow.getUTCHours(), shadow.getUTCMinutes(), shadow.getUTCSeconds(), shadow.getUTCMilliseconds()))
+  }
+  getMonth() { return this._shadow().getUTCMonth() }
+  getDate() { return this._shadow().getUTCDate() }
+  getDay() { return this._shadow().getUTCDay() }
+  getHours() { return this._shadow().getUTCHours() }
+  getMinutes() { return this._shadow().getUTCMinutes() }
+  getTime() { return this.ms }
+  setMilliseconds(v) { const s = this._shadow(); s.setUTCMilliseconds(v); this._commit(s) }
+  setSeconds(v) { const s = this._shadow(); s.setUTCSeconds(v); this._commit(s) }
+  /** @param {number} m @param {number} [s] @param {number} [ms] */
+  setMinutes(m, s, ms) {
+    const sh = this._shadow()
+    sh.setUTCMinutes(m, s ?? sh.getUTCSeconds(), ms ?? sh.getUTCMilliseconds())
+    this._commit(sh)
+  }
+  /** @param {number} h @param {number} [m] @param {number} [s] @param {number} [ms] */
+  setHours(h, m, s, ms) {
+    const sh = this._shadow()
+    sh.setUTCHours(h, m ?? sh.getUTCMinutes(), s ?? sh.getUTCSeconds(), ms ?? sh.getUTCMilliseconds())
+    this._commit(sh)
+  }
+  setDate(v) { const sh = this._shadow(); sh.setUTCDate(v); this._commit(sh) }
+  setMonth(v) { const sh = this._shadow(); sh.setUTCMonth(v); this._commit(sh) }
+}
+
+// EU 式回拨日 2026-10-25：本地 03:00（UTC+2）跳回 02:00（UTC+1）——墙钟
+// 02:00-02:59 出现两次；这一天有 25 个 epoch 小时，却只有 1440 个墙钟分钟。
+const fallBackZone = (() => {
+  const T = Date.UTC(2026, 9, 25, 1, 0, 0)   // 转变时刻：01:00 UTC
+  const DST = 120 * 60_000
+  const STD = 60 * 60_000
+  const offsetAt = (/** @type {number} */ ms) => (ms < T ? DST : STD)
+  return {
+    offsetAt,
+    /** @param {number} wallMs */
+    toEpoch(wallMs) {
+      const valid = [DST, STD].map((off) => wallMs - off).filter((e) => offsetAt(e) === wallMs - e)
+      if (valid.length > 0) return Math.min(...valid) // 歧义 → 转变前的时刻（ECMA-262/V8）
+      return wallMs - offsetAt(T - 1)                 // gap → 转变前偏移（前移越过缺口）
+    },
+  }
+})()
+
+check('DST fall-back hour fires each wall-clock minute exactly once (nextOccurrence walk over a synthetic zone)', () => {
+  const fields = parseCron('* * * * *')
+  const open = (/** @type {number} */ ms) => new ZoneDate(ms, fallBackZone)
+  const wallLabel = (/** @type {number} */ ms) => {
+    const s = new Date(ms + fallBackZone.offsetAt(ms))
+    return `${String(s.getUTCHours()).padStart(2, '0')}:${String(s.getUTCMinutes()).padStart(2, '0')}`
+  }
+  const start = fallBackZone.toEpoch(Date.UTC(2026, 9, 25, 0, 0))  // 回拨日的墙钟零点
+  const end = fallBackZone.toEpoch(Date.UTC(2026, 9, 26, 0, 0))    // 次日墙钟零点
+  // 调度器对 `* * * * *` 的确切触发/重排序列（arm()：从 max(now, firedAt + 1)
+  // 重算下一个），在合成时区上走完整一天：
+  let at = nextOccurrence(fields, start - 1, open)
+  const fires = []
+  while (at !== null && at < end) {
+    fires.push(at)
+    at = nextOccurrence(fields, at + 1, open)
+  }
+  const labels = fires.map(wallLabel)
+  // 零 epoch 重复：同一时刻不投两次。
+  assert.equal(new Set(fires).size, fires.length, 'no epoch fires twice')
+  // 每个墙钟分钟恰一次：25 个 epoch 小时产出 1440 次（墙钟分钟数），而不是
+  // POSIX 按 epoch 分钟的 1500 次。
+  assert.equal(fires.length, 1440, 'a 25-epoch-hour day yields one fire per WALL minute (1440), not per epoch minute (1500)')
+  assert.equal(new Set(labels).size, labels.length, 'no wall-clock minute label repeats')
+  for (let m = 0; m < 60; m++) {
+    const hhmm = `02:${String(m).padStart(2, '0')}`
+    assert.ok(labels.includes(hhmm), `the repeated wall minute ${hhmm} fires exactly once`)
+  }
+  // 两次触发之间墙钟从不倒退。
+  for (let i = 1; i < labels.length; i++) {
+    assert.ok(labels[i] > labels[i - 1], `wall time advances between fires: ${labels[i - 1]} → ${labels[i]}`)
+  }
+})
+
+/* ========================================================================== */
 /*                            validateTaskEntry                               */
 /* ========================================================================== */
 
@@ -315,6 +419,37 @@ try {
     assert.equal(off.enabled, false)
     const on = await service.toggle('nightly-report', true)
     assert.equal(on.enabled, true)
+  })
+
+  check('a schema-invalid task warns ONCE with its id named; repeat loads stay quiet (data behavior: still dropped)', async () => {
+    // 合法 JSON、schema 损坏的条目此前在 normalizeTask 静默丢弃——任务从镜像/
+    // 面板/调度器一起无声消失（JSON 解析失败有 .corrupt 留证，这一类没有）。
+    // 数据行为不变（仍丢弃），只补每进程一条具名 warn——与 loadTasksSafe 版本
+    // 拒绝告警同款 once 形状。
+    const warns = []
+    const originalLogger = ctx.logger
+    ctx.logger = { ...originalLogger, warn: (msg) => warns.push(String(msg)) }
+    const invalid = { id: 'broken-mode', enabled: true, cron: 'not a cron', action: { mode: 'steer', sessionId: 'session-live' }, promptTemplate: 'x' }
+    const writeRaw = () => writeFileSync(storagePath, JSON.stringify({ version: 1, tasks: [validSteer(), invalid] }), 'utf8')
+    try {
+      writeRaw()
+      // 每次落盘写（upsert/toggle/remove）都在锁内重读重规范化 onDisk——这是
+      // 可确定性驱动的加载路径（fs.watch 的防抖重载无法确定性触发）。
+      await service.toggle('nightly-report', false)
+      assert.equal(warns.length, 1, `exactly one named warn expected, got ${warns.length}: ${warns.join(' | ')}`)
+      assert.match(warns[0], /broken-mode/, 'the warn names the entry id')
+      assert.match(warns[0], /cron/, 'the warn names the reason')
+      // 数据行为不变：非法条目仍被丢弃，合法条目照常加载。
+      const listed = await service.list()
+      assert.equal(listed.tasks.filter(t => t.id === 'broken-mode').length, 0, 'the invalid task is still dropped')
+      assert.equal(listed.tasks.filter(t => t.id === 'nightly-report').length, 1, 'valid tasks still load')
+      // 同一条非法条目再次进加载路径：不刷屏。
+      writeRaw()
+      await service.toggle('nightly-report', true)
+      assert.equal(warns.length, 1, 'the once-per-process warn does not repeat')
+    } finally {
+      ctx.logger = originalLogger
+    }
   })
 
   check('runNow fires the steer action and records history', async () => {

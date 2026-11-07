@@ -410,6 +410,8 @@ var I18N_EN = {
   "，安装桥后才会执行。": "; they run only after the bridge is installed.",
   "还没有钩子": "No hooks yet",
   "钩子会在事件发生时自动执行命令：工具调用前后、提交提示词、会话开始或结束，以及子智能体启停。": "Hooks run commands automatically on events: before/after tool calls, prompt submission, session start/end, and subagent start/stop.",
+  "非 command 钩子（": "Non-command hook (",
+  "）：桥不执行、本面板不编辑，保存钩子时原样保留。": "): not run by the bridge and not editable here; preserved verbatim when hooks are saved.",
   "（未知路径）": "(unknown path)",
   "\n点击在资源管理器中定位": "\nClick to locate in the file manager",
   " 项已完成": " item(s) done",

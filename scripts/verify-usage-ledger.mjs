@@ -268,6 +268,27 @@ await checkAsync('9. two ledgers over one file merge instead of overwriting (cro
   assert.equal(existsSync(path + '.lock'), false, 'the cross-process lock is released')
 })
 
+await checkAsync('9b. a foreign write that only raises SAME-id counters (row count unchanged) still reaches the mirror', async () => {
+  // 双实例共享 $DSH_HOME：另一实例把同 id 行的计数涨了但行数不变时，
+  // adoptForeignRows 的「行数相等即跳过」捷径会让本次读仍回旧镜像——锁内
+  // persist 的 max-merge 会自愈，但期间仪表盘显示的是旧数。
+  const path = join(tmp, 'foreign-counters.json')
+  const ledger = createUsageLedger({ path, enqueue: (op) => Promise.resolve().then(op), now: () => 5000 })
+  await ledger.record([session({ id: 's-live' })])
+  // The foreign instance: same single row (row count unchanged), higher
+  // counters, newer stamp — exactly what its own persist would write.
+  const foreign = mergeUsageLedger([], [session({
+    id: 's-live', messageCount: 30, assistantCount: 12,
+    tokens: { input: 150, output: 40, cacheRead: 320, cacheWrite: 6 },
+  })], 6000).entries
+  assert.equal(foreign.length, 1, 'scenario setup: the foreign write keeps the row count')
+  writeUsageLedger(path, foreign)
+  // A refresh that learned nothing for ME now walks adoptForeignRows:
+  const rows = await ledger.record([session({ id: 's-live' })])
+  assert.equal(rows.find(r => r.id === 's-live').input, 150, 'the raised foreign counter is adopted, not hidden behind the row-count shortcut')
+  assert.equal(ledger.entries().find(r => r.id === 's-live').assistantMsgs, 12, 'the mirror adopts the merged result too')
+})
+
 check('10. a summaryError row counts as live but never zeroes the stored totals', () => {
   // sessionAdmin.list() flags a log it could not read (Windows write-lock
   // window, permissions, a newer session format) with `summaryError`, the row
@@ -550,6 +571,143 @@ await checkAsync('12d. a page-level fallback title never overwrites an explicit 
   await ctx.provided.sessionAdmin.deleteSession('sess-fallback')
   const row = readUsageLedger(ledgerPath).find((e) => e.id === 'sess-fallback')
   assert.equal(row.title, 'Real Title', `the explicit title survives a later page's fallback, got ${JSON.stringify(row.title)}`)
+})
+
+// ─── 12f. 折叠镜像官方 usageOf：attempt 与流内 usage 不再漏计 ───────────────
+// 官方口径（token-meter usage-projection.ts 的 usageOf）：assistant/message 取
+// data.usage，缺失时取 stream 内最后一个 raw `usage` chunk；assistant/attempt
+// 无 usage 字段（core/session types），只取 stream——已结算的失败/重试尝试计
+// 入总数。折叠只认 data.usage 时，attempt 与流内样本全部漏计。
+await checkAsync('12f. the fold mirrors official usageOf: attempt streams and in-stream usage samples count', async () => {
+  const { applySessionAdmin } = await import(new URL('../lib/session-admin.js', import.meta.url).href)
+  const events = [
+    // assistant/attempt: no usage field of its own — the stream carries it.
+    { type: 'assistant/attempt', seq: 0, time: 0, data: { turn: 1, step: 1, stream: [{ type: 'chunk', time: 1, chunk: { type: 'usage', usage: { inputTokens: 200, outputTokens: 20, cacheReadTokens: 2, cacheWriteTokens: 1 } } }] } },
+    // assistant/message: data.usage absent — the stream tail chunk carries it.
+    { type: 'assistant/message', seq: 1, time: 0, data: { turn: 1, step: 2, stream: [{ type: 'chunk', time: 2, chunk: { type: 'usage', usage: { inputTokens: 500, outputTokens: 50, cacheReadTokens: 5, cacheWriteTokens: 2 } } }] } },
+    // assistant/message: the classic data.usage shape still folds.
+    { type: 'assistant/message', seq: 2, time: 0, data: { usage: { inputTokens: 300, outputTokens: 30, cacheReadTokens: 3, cacheWriteTokens: 1 } } },
+  ]
+  const handle = {
+    read: async (offset, length) => ({ eventState: {}, events: events.slice(offset, offset + length) }),
+    close: async () => {},
+  }
+  const persistence = {
+    stat: async () => ({ header: { id: 'sess-attempt', cwd: 'E:/proj/fold', createdAt: 1 } }),
+    open: async () => handle,
+  }
+  const path = join(tmp, 'whole-log-attempt.json')
+  const usageLedger = createUsageLedger({ path, enqueue: (op) => Promise.resolve().then(op) })
+  const ctx = {
+    logger: { info: () => {}, warn: () => {}, error: () => {} },
+    sessionPersistence: persistence,
+    get: () => undefined,
+    provide: (key, service) => { ctx.provided ??= {}; ctx.provided[key] = service },
+    provided: {},
+    effect: (fn) => fn(),
+  }
+  applySessionAdmin(ctx, {
+    audit: null,
+    handleCapture: { get: () => undefined, delete: () => {}, size: () => 0, wrapped: false },
+    usageLedger,
+    usage: { drainObservedUsage: async () => {}, observedIds: () => new Set(), snapshotIntervalMs: 0 },
+    cfg: { sessionEventScanCap: 4 },
+  })
+  await ctx.provided.sessionAdmin.deleteSession('sess-attempt')
+  const row = readUsageLedger(path).find((e) => e.id === 'sess-attempt')
+  assert.ok(row, 'the delete wrote a ledger row')
+  assert.equal(row.input, 1000, `attempt stream (200) + message stream tail (500) + data.usage (300) all fold, got ${row.input}`)
+  assert.equal(row.output, 100, '…output across all three samples too')
+  assert.equal(row.assistantMsgs, 2, 'an attempt is not an assistant message — only real messages count')
+})
+
+// ─── 12g. 删前快照先取权威投影（与 list() 路径同规）────────────────────────
+// list() 早已是「投影优先、折叠兜底」；删前快照却只写 wholeLogUsageFold——折
+// 叠漏掉的 attempt/流内 usage 本可由权威投影修正，观察中会话又被台账 protect
+// 挡住读路径，欠数就此成为台账终值。快照必须先读 projectionTokensOf，读不到
+// 再落回折叠（读失败不清零既有真实数字的守卫不变）。
+await checkAsync('12g. the pre-removal snapshot takes the authoritative projection over its own fold', async () => {
+  const { applySessionAdmin } = await import(new URL('../lib/session-admin.js', import.meta.url).href)
+  // The log folds to 1000 input; the projection (which sees attempt/stream
+  // samples the fold misses) says 5000 — deliberately distinguishable.
+  const events = []
+  for (let i = 0; i < 10; i++) {
+    events.push({ type: 'assistant/message', seq: i, time: 0, data: { usage: { inputTokens: 100, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 } } })
+  }
+  const handle = {
+    read: async (offset, length) => ({ eventState: {}, events: events.slice(offset, offset + length) }),
+    close: async () => {},
+  }
+  const persistence = {
+    stat: async () => ({ header: { id: 'sess-proj', cwd: 'E:/proj/fold', createdAt: 1 } }),
+    open: async () => handle,
+  }
+  const path = join(tmp, 'whole-log-projection.json')
+  const usageLedger = createUsageLedger({ path, enqueue: (op) => Promise.resolve().then(op) })
+  const ctx = {
+    logger: { info: () => {}, warn: () => {}, error: () => {} },
+    sessionPersistence: persistence,
+    get: (key) => (key === 'sessionProjectionCache'
+      ? { cachedSnapshot: () => ({ values: { tokenUsage: { uncachedInputTokens: 5000, outputTokens: 40, cacheReadTokens: 0, cacheWriteTokens: 0 } } }) }
+      : undefined),
+    provide: (key, service) => { ctx.provided ??= {}; ctx.provided[key] = service },
+    provided: {},
+    effect: (fn) => fn(),
+  }
+  applySessionAdmin(ctx, {
+    audit: null,
+    handleCapture: { get: () => undefined, delete: () => {}, size: () => 0, wrapped: false },
+    usageLedger,
+    usage: { drainObservedUsage: async () => {}, observedIds: () => new Set(), snapshotIntervalMs: 0 },
+    cfg: { sessionEventScanCap: 4 },
+  })
+  await ctx.provided.sessionAdmin.deleteSession('sess-proj')
+  const row = readUsageLedger(path).find((e) => e.id === 'sess-proj')
+  assert.ok(row, 'the delete wrote a ledger row')
+  assert.equal(row.input, 5000, `the snapshot carries the authoritative projection (5000), not its own fold (1000), got ${row.input}`)
+  assert.equal(row.output, 40, '…same for the other buckets')
+})
+
+// ─── 12i. 无 title 事件的跨页折叠保留整条日志的回退标题 ────────────────────
+// deriveSessionSummary 只在整份日志无 title 事件时用首条摘要兜底出回退标题；
+// 跨页折叠的页级守卫刻意不落回退标题（不得覆盖真实 title），却没人补整条兜
+// 底——无 `session/title` 事件的会话删后台账行永久失去对话名（跌回 cwd
+// basename）。跨页折叠的 title 必须与整数组折叠一致：首行摘要。
+await checkAsync('12i. a title-less multi-page log keeps the whole-log fallback title across pages', async () => {
+  const { applySessionAdmin } = await import(new URL('../lib/session-admin.js', import.meta.url).href)
+  const events = [{ type: 'user/message', seq: 0, time: 0, data: { content: [{ type: 'text', text: '帮我排查删除会话后用量丢失的问题' }] } }]
+  for (let i = 1; i < 6001; i++) {
+    events.push({ type: 'assistant/message', seq: i, time: 0, data: {} })
+  }
+  const handle = {
+    read: async (offset, length) => ({ eventState: {}, events: events.slice(offset, offset + length) }),
+    close: async () => {},
+  }
+  const persistence = {
+    stat: async () => ({ header: { id: 'sess-untitled', cwd: 'E:/proj/fold', createdAt: 1 } }),
+    open: async () => handle,
+  }
+  const path = join(tmp, 'whole-log-untitled.json')
+  const usageLedger = createUsageLedger({ path, enqueue: (op) => Promise.resolve().then(op) })
+  const ctx = {
+    logger: { info: () => {}, warn: () => {}, error: () => {} },
+    sessionPersistence: persistence,
+    get: () => undefined,
+    provide: (key, service) => { ctx.provided ??= {}; ctx.provided[key] = service },
+    provided: {},
+    effect: (fn) => fn(),
+  }
+  applySessionAdmin(ctx, {
+    audit: null,
+    handleCapture: { get: () => undefined, delete: () => {}, size: () => 0, wrapped: false },
+    usageLedger,
+    usage: { drainObservedUsage: async () => {}, observedIds: () => new Set(), snapshotIntervalMs: 0 },
+    cfg: { sessionEventScanCap: 4 },
+  })
+  await ctx.provided.sessionAdmin.deleteSession('sess-untitled')
+  const row = readUsageLedger(path).find((e) => e.id === 'sess-untitled')
+  assert.ok(row, 'the delete wrote a ledger row')
+  assert.equal(row.title, '帮我排查删除会话后用量丢失的问题', `the whole-log fallback title (first summary line, same as a whole-array fold) survives, got ${JSON.stringify(row.title)}`)
 })
 
 // ─── 12c. archive 对缺 archiveSession 的 registry 给具名拒绝 ───────────────

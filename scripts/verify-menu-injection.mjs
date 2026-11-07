@@ -91,6 +91,179 @@ check('the account-menu trigger is matched by its exact aria-label only', () => 
     'the ambiguous 更多/More fallback is gone (it clicked the sidebar menu on rc.4)')
 })
 
+// ─── settings.section.icon injection contract (P2-8) ────────────────────────
+// dsh 0.2.2-alpha.3 (PR #7624) added the first-class nav-icon slot
+// `settings.section.icon` AND made the nav row's first span the icon
+// CONTAINER (label is the second span) — so the old label-scraper DOM repaint
+// stopped matching anything on that shell shape. The contract pinned here:
+//   - a host that DECLARES the icon slot gets one entry per plugin-owned
+//     section id (settings.section.icon, registration id = section id), and
+//     the DOM repaint observer is NOT installed;
+//   - a host that declares the section but not the icon slot (pre-0.2.2
+//     settings dialog; both slots come from ONE children table) keeps the DOM
+//     repaint — old rows still get their glyphs, no slot registration happens;
+//   - while the settings feature has declared nothing, neither path installs;
+//     the declaration event decides.
+// Driven through the built bundle's apply() against a slots mock whose spec()
+// probe can declare slots on demand.
+const checkAsync = async (name, fn) => {
+  try { await fn(); console.log(`  ok  ${name}`) }
+  catch (err) { failures += 1; console.error(`  FAIL ${name}: ${err.message}`) }
+}
+
+{
+  const { JSDOM } = await import('jsdom')
+  const React = (await import('react')).default
+  const { createRoot } = await import('react-dom/client')
+  const { makeClientRequire } = await import('./lib/harness-client.mjs')
+
+  const dom = new JSDOM('<!doctype html><html><head></head><body></body></html>', { url: 'http://localhost/' })
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  globalThis.MutationObserver = dom.window.MutationObserver
+  dom.window.localStorage.setItem('dsh-admin-lang', 'zh')
+  const registrations = []
+  globalThis.window.__ModuleLoader__ = { load: (registration) => registrations.push(registration) }
+  new Function('window', readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8'))(globalThis.window)
+  const clientExports = registrations[0].factory(makeClientRequire({ react: React, reactDom: { createRoot } }))
+
+  // Each scenario runs against its OWN document: the repaint and the observer
+  // both read the global at call time, and a leftover painted row from one
+  // scenario would be re-counted by the next one.
+  async function withScenarioDom(fn) {
+    const scenarioDom = new JSDOM('<!doctype html><html><head></head><body></body></html>', { url: 'http://localhost/' })
+    const prev = { window: globalThis.window, document: globalThis.document, observer: globalThis.MutationObserver }
+    globalThis.window = scenarioDom.window
+    globalThis.document = scenarioDom.window.document
+    globalThis.MutationObserver = scenarioDom.window.MutationObserver
+    scenarioDom.window.localStorage.setItem('dsh-admin-lang', 'zh')
+    try { await fn() } finally {
+      globalThis.window = prev.window
+      globalThis.document = prev.document
+      globalThis.MutationObserver = prev.observer
+      scenarioDom.window.close()
+    }
+  }
+
+  /** A slots double with a declaration probe: `declare` adds a slot and fires
+   * its subscribers, mimicking the registry's declaration event. */
+  function makeSlots(initiallyDeclared) {
+    const declared = new Set(initiallyDeclared)
+    const api = {
+      injectCalls: [],
+      registerCalls: [],
+      subscribers: [],
+      spec: (name) => (declared.has(name) ? { name } : undefined),
+      subscribe: (name, cb) => { api.subscribers.push({ name, cb }); return () => {} },
+      inject: (name, cb) => { api.injectCalls.push({ name, cb }); return () => {} },
+      register: (options, component) => { api.registerCalls.push({ options, component }); return () => {} },
+      declare: (name) => {
+        declared.add(name)
+        for (const s of api.subscribers) { if (s.name === name) s.cb() }
+      },
+    }
+    return api
+  }
+
+  function makeCtx(slots) {
+    const disposers = []
+    return {
+      slots,
+      disposers,
+      effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d); return d },
+      connection: { rpc: { call: () => Promise.reject(new Error('no host in this harness')) } },
+    }
+  }
+
+  /** One OLD-SHELL nav row: svg glyph first child, label span second — the
+   * shape the label-keyed DOM repaint was built against. */
+  function addOldFormRow(labelText) {
+    const row = document.createElement('button')
+    const gear = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    row.appendChild(gear)
+    const span = document.createElement('span')
+    span.textContent = labelText
+    row.appendChild(span)
+    const nav = document.createElement('nav')
+    nav.appendChild(row)
+    const dialog = document.createElement('div')
+    dialog.setAttribute('role', 'dialog')
+    dialog.setAttribute('aria-modal', 'true')
+    dialog.appendChild(nav)
+    document.body.appendChild(dialog)
+    return dialog
+  }
+
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 60))
+  const iconInjects = (slots) => slots.injectCalls.filter((i) => i.name === 'settings.section.icon')
+  const EXPECTED_IDS = ['automation', 'ch-commands', 'ch-hooks', 'extensions', 'mcp-servers', 'usage-dashboard']
+
+  await checkAsync('new host (icon slot declared): one settings.section.icon entry per plugin section id, DOM repaint NOT installed', async () => {
+    await withScenarioDom(async () => {
+      const slots = makeSlots(['settings.section', 'settings.plugins.tab', 'settings.section.icon'])
+      const ctx = makeCtx(slots)
+      clientExports.apply(ctx)
+      try {
+        assert.equal(iconInjects(slots).length, EXPECTED_IDS.length,
+          `one inject per plugin-owned section id (got ${iconInjects(slots).length})`)
+        for (const entry of iconInjects(slots)) entry.cb()
+        const ids = slots.registerCalls
+          .filter((r) => r.options.name === 'settings.section.icon')
+          .map((r) => r.options.id).sort()
+        assert.deepEqual(ids, EXPECTED_IDS, 'the registration ids are exactly the section ids (usage-dashboard + automation + the B-6 fallback ids)')
+        for (const r of slots.registerCalls) {
+          assert.equal(typeof r.component, 'function', 'each icon entry registers a component')
+        }
+        addOldFormRow('用量仪表盘')
+        await settle()
+        assert.equal(document.querySelectorAll('svg[data-dsh-admin-nav-icon]').length, 0,
+          'the label-scraper DOM repaint is not installed when the slot path is live')
+      } finally {
+        for (const d of ctx.disposers.reverse()) { try { d() } catch { /* teardown */ } }
+      }
+    })
+  })
+
+  await checkAsync('old host (section declared, icon slot not): NO slot registration, DOM repaint still paints the rows', async () => {
+    await withScenarioDom(async () => {
+      const slots = makeSlots(['settings.section', 'settings.plugins.tab'])
+      const ctx = makeCtx(slots)
+      clientExports.apply(ctx)
+      try {
+        assert.equal(iconInjects(slots).length, 0,
+          'nothing registers into settings.section.icon on a host that never declares it')
+        addOldFormRow('自动化')
+        await settle()
+        const painted = document.querySelectorAll('svg[data-dsh-admin-nav-icon]')
+        assert.equal(painted.length, 1, 'the old-form nav row got its glyph repainted')
+        assert.equal(painted[0].getAttribute('data-dsh-admin-nav-icon'), '自动化', 'the mark carries the label key')
+      } finally {
+        for (const d of ctx.disposers.reverse()) { try { d() } catch { /* teardown */ } }
+      }
+    })
+  })
+
+  await checkAsync('undetermined at apply (nothing declared): neither path installs; the icon declaration arms the slot path', async () => {
+    await withScenarioDom(async () => {
+      const slots = makeSlots([])
+      const ctx = makeCtx(slots)
+      clientExports.apply(ctx)
+      try {
+        assert.equal(iconInjects(slots).length, 0, 'no slot entries while the settings feature has not declared')
+        addOldFormRow('用量仪表盘')
+        await settle()
+        assert.equal(document.querySelectorAll('svg[data-dsh-admin-nav-icon]').length, 0,
+          'and the DOM repaint observer is not installed either (it would idle forever)')
+        slots.declare('settings.section.icon')
+        assert.equal(iconInjects(slots).length, EXPECTED_IDS.length,
+          'the declaration event arms the slot path')
+      } finally {
+        for (const d of ctx.disposers.reverse()) { try { d() } catch { /* teardown */ } }
+      }
+    })
+  })
+}
+
 if (failures > 0) {
   console.error(`\n${failures} check(s) FAILED`)
   process.exit(1)

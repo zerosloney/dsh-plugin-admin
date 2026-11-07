@@ -64,6 +64,11 @@ const SATISFIED = [
   ['0.1.7-rc.2', '^0.1.6'],
   ['0.1.7-rc.2', '>=0.1.5'],
   ['0.1.7-rc.2', '*'],
+  // The workspace protocols are PEERS semantics: the host substitutes the
+  // runtime version for these three values in peerDependencies only
+  // (plugin-compatibility.ts:60 `["workspace:^",...].includes(range) ?
+  // runtimeVersion : range`). engines.dsh gets NO substitution — those
+  // refusals are pinned engines-side in check 9.
   ['0.1.7-rc.2', 'workspace:*'],
   ['0.1.7-rc.2', 'workspace:^'],
   ['0.1.7-rc.2', 'workspace:~'],
@@ -293,6 +298,38 @@ check('7. versionExemptionFor treats a missing or broken compatibility.json as n
   }
 })
 
+check('7b. versionExemptionFor mirrors the host record rules exactly (key shape, all-canonical list, whole-record drop)', () => {
+  // 宿主 readProfileCompatibility（app-boot profile-compatibility.ts）逐条校验、
+  // 任一不过整条记录丢弃：键须过 PACKAGE_NAME（小写 npm 名正则）+ canonical
+  // 精确版本（isExactPluginVersion：semver 解析成立且字符串是解析结果的规范
+  // 拼写——v 前缀拒绝、+build 接受），版本列表须全为 canonical exact。本读取
+  // 器宽松一丝，面板就会替宿主说「已豁免」——方向必须保守。
+  const profile = mkdtempSync(join(tmpdir(), 'peer-compat-exempt-strict-'))
+  try {
+    writeFileSync(join(profile, 'compatibility.json'), JSON.stringify({
+      // 混入一个 v 前缀项：宿主 isVersionList 整条拒绝——不得读作有效豁免。
+      'v-prefixed@1.0.0': ['v0.2.2-rc.1', '0.2.2-rc.1'],
+      // 全 canonical 列表 + 合法键：豁免成立。
+      'clean@2.0.0': ['0.2.2-rc.1'],
+      // +build 元数据：键与列表项都按规范拼写接受（宿主 isExactPluginVersion 同款）。
+      'built@1.0.0+build.1': ['0.2.2-rc.1+build.7'],
+      // 大写包名键：宿主 PACKAGE_NAME 只收小写 npm 名——整条丢弃。
+      'Mixed-Case@3.0.0': ['0.2.2-rc.1'],
+    }, null, 2))
+    const exempted = versionExemptionFor(profile, '0.2.2-rc.1')
+    assert.equal(exempted('v-prefixed', '1.0.0'), false, 'one v-prefixed list entry voids the whole record, exactly as the host reads it')
+    assert.equal(exempted('clean', '2.0.0'), true, 'an all-canonical list under a valid key still exempts')
+    assert.equal(exempted('built', '1.0.0+build.1'), false, 'exact comparison: the grant names 0.2.2-rc.1+build.7, not the bare runtime')
+    assert.equal(versionExemptionFor(profile, '0.2.2-rc.1+build.7')('built', '1.0.0+build.1'), true, 'a canonical +build key and list item grant when the runtime matches exactly')
+    assert.equal(exempted('Mixed-Case', '3.0.0'), false, 'an uppercase package-name key fails the host PACKAGE_NAME regex and is dropped')
+    // v 前缀的插件版本键同样整条拒绝。
+    writeFileSync(join(profile, 'compatibility.json'), JSON.stringify({ 'vp@v2.0.0': ['0.2.2-rc.1'] }))
+    assert.equal(versionExemptionFor(profile, '0.2.2-rc.1')('vp', 'v2.0.0'), false, 'a v-prefixed KEY version is not canonical — record dropped')
+  } finally {
+    rmSync(profile, { recursive: true, force: true })
+  }
+})
+
 check('8. package.json engines.dsh carries BOTH a verified floor and an unverified-minor ceiling', () => {
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
   const declared = manifest?.engines?.dsh
@@ -315,6 +352,55 @@ check('8. package.json engines.dsh carries BOTH a verified floor and an unverifi
   const compat = readFileSync(new URL('../docs/COMPAT.md', import.meta.url), 'utf8')
   assert.ok(compat.includes('0.3.0'),
     'docs/COMPAT.md 的版本策略头应声明与 engines.dsh 相同的上界（提到 0.3.0）')
+})
+
+await checkAsync('9. engines.dsh is evaluated PLAIN (no workspace substitution): workspace:* refuses, the same value as a peer still passes', async () => {
+  // The host's engines branch runs `satisfies(runtimeVersion, range)` on the
+  // LITERAL string (plugin-compatibility.ts:41-43, 53-57): pnpm rewrites
+  // workspace: protocols in dependencies at publish but NOT in engines, so a
+  // monorepo package that ships `engines.dsh: workspace:*` is judged unmet
+  // there and boot skips the bundle. The precheck must warn exactly like
+  // that — while the peers branch keeps its substitution.
+  const { satisfiesPlainDshRange } = await import('../lib/peer-compat.js')
+  assert.equal(typeof satisfiesPlainDshRange, 'function', 'peer-compat exports the plain (engines) evaluator')
+  assert.equal(satisfiesPlainDshRange('0.2.1-rc.2', 'workspace:*'), false, 'engines.dsh workspace:* is unmet (the host compares the raw string)')
+  assert.equal(satisfiesPlainDshRange('0.2.1-rc.2', 'workspace:^'), false, 'engines.dsh workspace:^ is unmet too')
+  assert.equal(satisfiesPlainDshRange('0.2.1-rc.2', 'workspace:~'), false, 'engines.dsh workspace:~ is unmet too')
+  assert.equal(satisfiesPlainDshRange('0.2.1-rc.2', ''), false, 'an empty engines.dsh stays unmet on the plain path')
+  assert.equal(satisfiesPlainDshRange('0.2.1-rc.2', '>=0.1.7-rc.2 <0.3.0-0'), true, 'a real engines.dsh range evaluates identically on the plain path')
+  // The peers path keeps the substitution — same values, still satisfied.
+  assert.equal(satisfiesDshRange('0.2.1-rc.2', 'workspace:*'), true, 'peerDependencies workspace:* still names the current runtime')
+  assert.equal(satisfiesDshRange('0.2.1-rc.2', 'workspace:^'), true, 'peerDependencies workspace:^ still names the current runtime')
+  assert.equal(satisfiesDshRange('0.2.1-rc.2', 'workspace:~'), true, 'peerDependencies workspace:~ still names the current runtime')
+
+  // End to end through the precheck (assessInstalledCompat): the engines.dsh
+  // verdict must follow the plain path, the peers verdict the substituted one.
+  const { assessInstalledCompat } = await import('../lib/plugin-admin.js')
+  const profile = mkdtempSync(join(tmpdir(), 'peer-compat-engines-'))
+  try {
+    process.env.DSH_RUNTIME_VERSION = '0.2.1-rc.2'
+    resetRuntimeVersionCacheForTests()
+    const pkgDir = join(profile, 'node_modules', '@deepseek-ai', 'dsh-fake-engine-plugin')
+    const writeFixture = (/** @type {Record<string, unknown>} */ manifestExtra) => {
+      mkdirSync(pkgDir, { recursive: true })
+      writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-fake-engine-plugin', version: '1.0.0', ...manifestExtra }))
+    }
+    writeFileSync(join(profile, 'package.json'), JSON.stringify({ name: 'profile-fixture', version: '0.0.0', dependencies: { '@deepseek-ai/dsh-fake-engine-plugin': '^1.0.0' } }))
+
+    writeFixture({ engines: { dsh: 'workspace:*' }, peerDependencies: { '@deepseek-ai/dsh': '^0.1.6' } })
+    const enginesVerdict = assessInstalledCompat(profile, null)
+    assert.equal(enginesVerdict.ok, false, 'engines.dsh workspace:* is flagged incompatible (the host skips this bundle at boot)')
+    assert.deepEqual(enginesVerdict.rows[0]?.incompatible, { 'engines.dsh': 'workspace:*' }, 'the row names engines.dsh with its literal range')
+
+    writeFixture({ peerDependencies: { '@deepseek-ai/dsh': 'workspace:*' } })
+    const peersVerdict = assessInstalledCompat(profile, null)
+    assert.equal(peersVerdict.ok, true, 'the same workspace value as a peerDependency stays compatible')
+    assert.deepEqual(peersVerdict.rows, [], 'no warning rows for the peers shape')
+  } finally {
+    delete process.env.DSH_RUNTIME_VERSION
+    resetRuntimeVersionCacheForTests()
+    rmSync(profile, { recursive: true, force: true })
+  }
 })
 
 console.log(results.join('\n'))

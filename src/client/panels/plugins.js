@@ -120,7 +120,7 @@ export function PluginsSection(props) {
   // finishing mid auto-check). Replayed when that one settles.
   var pendingForceRef = useRef(false)
   // Same single-flight contract for the mutating actions (install / upgrade /
-  // upgrade-all / remove): the `busy` state field only drives the disabled
+  // upgrade-all / remove / enable-toggle): the `busy` state field only drives the disabled
   // button visuals; the entry guards read the ref so a stale render closure
   // can never let a second mutation through.
   var busyRef = useRef(false)
@@ -518,10 +518,13 @@ function checkUpdates(force) {
    * @param {boolean} disabled - true to write the disable rows, false to remove them.
    */
   function toggleEnabled(name, disabled) {
+    if (busyRef.current) return
+    busyRef.current = true
     patchPlugin({ busy: true, error: '', note: '' })
     callRemote('pluginAdmin/setEnabled', { name: name, disabled: disabled }).then(function (result) {
       if (!alive.current) return
       if (result.ok) {
+        busyRef.current = false
         var value = result.value || {}
         var rows = (value.rows && value.rows.length) || 0
         patchPlugin({
@@ -537,11 +540,13 @@ function checkUpdates(force) {
         return
       }
       var failMessage = (disabled ? dshT('停用') : dshT('启用')) + dshT('失败：') + messageOf(result.error)
+      busyRef.current = false
       patchPlugin({ busy: false, error: failMessage })
       showToast('error', failMessage)
       reloadPlugins(true)
     }, function (failure) {
       if (!alive.current) return
+      busyRef.current = false
       patchPlugin({ busy: false, error: dshT('调用失败：') + messageOf(failure) })
     })
   }
@@ -635,7 +640,7 @@ export function renderPluginsView(view, patch, install, remove, checkUpdates, up
       disabled: !canSwitchLanguage(),
       value: currentLanguage(),
       onChange: function (/** @type {PluginsInputEvent} */ e) {
-        if (!setAdminLang(e.target.value)) showToast(dshT('宿主没有接受这次语言切换'))
+        if (!setAdminLang(e.target.value)) showToast('error', dshT('宿主没有接受这次语言切换'))
       },
     },
       createElement('option', { value: 'zh', key: 'zh' }, '中文'),

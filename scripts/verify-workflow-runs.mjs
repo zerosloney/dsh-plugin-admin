@@ -1549,6 +1549,50 @@ await check('record.label and record.args are capped at the record-field budget'
   assert.equal(journal.argsTruncated, true, 'the preview is flagged so a resume can tell reality from a cut')
 })
 
+await check('oversized args: the script sees the LIVE object, the journal the flagged preview, restart inheritance fails loud', async () => {
+  const bundle = makeCtx()
+  const home = join(tmpBase, 'args-live')
+  const r = makeRegistry(bundle.ctx, home)
+  // 3 × 5000 字符 ⇒ 整体超 8K 预算，单键不超——盘上投影是整体截断预览。
+  const script = `return { got: typeof args, n: Object.keys(args).length }`
+  const bigArgs = { a: 'A'.repeat(5000), b: 'B'.repeat(5000), c: 'C'.repeat(5000) }
+  const { id } = await r.start({ script, args: bigArgs, parent: { id: 'sess-args-live' } })
+  const rec = await runToDone({ id }, r)
+  assert.equal(rec.status, 'completed')
+  // (a) 执行输入是活值：脚本收到完整 object，而不是截断预览字符串。
+  assert.deepEqual(rec.result, { got: 'object', n: 3 },
+    'the script received the full live args object, not the truncated preview string')
+  // (b) 落盘的是预算投影：截断预览串 + argsTruncated 旗标。
+  const journal = JSON.parse(readFileSync(join(home, 'workflows', 'runs', id + '.json'), 'utf8'))
+  assert.equal(typeof journal.args, 'string', 'the journal carries the bounded preview, not the live object')
+  assert.equal(journal.argsTruncated, true, 'the preview is flagged')
+  // 同进程改建一个仍活跃的 run：内存记录持有活值，继承裁决优先取它，不被拒。
+  const bundleSlow = makeCtx({ slow: true })
+  const homeLive = join(tmpBase, 'args-live-active')
+  const rLive = makeRegistry(bundleSlow.ctx, homeLive)
+  const liveScript = `await agent('long one')\nreturn { got: typeof args, n: Object.keys(args).length }`
+  const { id: liveId } = await rLive.start({ script: liveScript, args: bigArgs, parent: { id: 'sess-args-live' } })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  const amended = await rLive.amend(liveId, `return { got: typeof args, n: Object.keys(args).length }`, { parent: { id: 'sess-args-live' } })
+  const amendedRec = await runToDone(amended, rLive)
+  assert.equal(amendedRec.status, 'completed')
+  assert.deepEqual(amendedRec.result, { got: 'object', n: 3 },
+    'same-process amend of an active run inherits the live args object')
+  // (c) 模拟重启：fresh registry 只读盘上带旗标的残片。不带显式 args 的
+  // resume 拒绝静默继承（报错点名截断与显式重传）；带显式 args 正常跑。
+  const r2 = makeRegistry(bundle.ctx, home)
+  await assert.rejects(
+    () => r2.resume(id, { parent: { id: 'sess-args-live' } }),
+    /截断|显式|args/,
+    'a restart resume refuses to silently inherit the flagged preview',
+  )
+  const resumed = await r2.resume(id, { parent: { id: 'sess-args-live' }, args: { fresh: 1 } })
+  const resumedRec = await runToDone(resumed, r2)
+  assert.equal(resumedRec.status, 'completed')
+  assert.deepEqual(resumedRec.result, { got: 'object', n: 1 },
+    'an explicitly retransmitted args runs normally after restart')
+})
+
 await check('pendingQuestion.text is capped at the record-field budget', async () => {
   const bundle = makeCtx()
   const home = join(tmpBase, 'askcap')

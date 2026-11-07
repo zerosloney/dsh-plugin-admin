@@ -335,6 +335,72 @@ try {
     assert.equal((await service.listHooks()).bridgeMounted, false, 'teardown of the bridge runtime unmounts the flag')
   })
 
+  await check('hooks: foreign (non-command) entries survive reads and every full-file rewrite', async () => {
+    // P2-1：受管重写曾把非 command 钩子（宿主桥合法解析、但只跳过不改写的
+    // `{"type":"prompt",…}` 等）在任意一次整文件重建里改写成空 command——内容
+    // 静默销毁，且空 command 会被桥当可运行钩子每次匹配都执行失败。判据与宿主
+    // 桥同款（hooks-claude-code/src/config.ts:97：`typeof hook.type === 'string'
+    // ? hook.type : 'command'`）——无 type 字段的旧式条目按 command 受管。
+    const isolated = {
+      commandsDir: join(tempRoot, 'foreign-commands'),
+      hooksPath: join(tempRoot, 'foreign-hooks.json'),
+      disabledPath: join(tempRoot, 'foreign-disabled.json'),
+    }
+    const stub = makeStubCtx(profileDir)
+    applyCommandHookAdmin(stub.ctx, { settings: isolated })
+    const svc = stub.provided.get('commandHookAdmin')
+    const promptHook = { type: 'prompt', prompt: 'x' }
+    writeFileSync(isolated.hooksPath, JSON.stringify({
+      PreToolUse: [{ matcher: 'bash', hooks: [{ type: 'command', command: 'legacy.sh' }, promptHook] }],
+      UserPromptSubmit: [{ hooks: [{ command: 'old-style.sh' }] }],
+    }), 'utf8')
+    const listed = await svc.listHooks()
+    // (a) list 携带 foreign 标记（含原因文案键 foreignType = 原始 type 值），
+    //     面板据此渲染为不可编辑行。
+    const foreign = listed.hooks.find(h => h.foreign === true)
+    assert.ok(foreign, 'the prompt hook is listed as a foreign entry')
+    assert.equal(foreign.event, 'PreToolUse')
+    assert.equal(foreign.matcher, 'bash', 'the group matcher rides the foreign entry')
+    assert.equal(foreign.foreignType, 'prompt', 'the raw type value rides the entry')
+    // (c) 旧式无 type 条目：桥缺省即 command（config.ts:97），插件同款受管，
+    //     不是 foreign。
+    const oldStyle = listed.hooks.find(h => h.command === 'old-style.sh')
+    assert.ok(oldStyle, 'a type-less old-style entry stays a managed command entry')
+    assert.equal(oldStyle.foreign, undefined, 'type-less entries are NOT foreign')
+    // (b) 任意一次受管动词（保存 / 停用 / 删除）之后，外来条目按 JSON 语义
+    //     原样保留：type、prompt 不得变型，内容不得丢。
+    const cmd = listed.hooks.find(h => h.command === 'legacy.sh')
+    await svc.saveHook({ id: cmd.id, event: 'PreToolUse', matcher: 'bash', command: 'edited.sh', timeoutSec: null, enabled: true })
+    let root = JSON.parse(readFileSync(isolated.hooksPath, 'utf8'))
+    assert.deepEqual(root.PreToolUse, [
+      { matcher: 'bash', hooks: [{ type: 'command', command: 'edited.sh' }] },
+      { matcher: 'bash', hooks: [promptHook] },
+    ], 'save: the prompt hook survives verbatim beside the edited command hook')
+    const relisted = await svc.listHooks()
+    await svc.setHookEnabled(relisted.hooks.find(h => h.command === 'edited.sh').id, false)
+    root = JSON.parse(readFileSync(isolated.hooksPath, 'utf8'))
+    assert.deepEqual(root.PreToolUse, [
+      { matcher: 'bash', hooks: [promptHook] },
+    ], 'disable (cross-store move): the prompt hook survives verbatim')
+    const back = await svc.listHooks()
+    await svc.setHookEnabled(back.hooks.find(h => h.command === 'edited.sh').id, true)
+    const enabled = await svc.listHooks()
+    await svc.deleteHook(enabled.hooks.find(h => h.command === 'edited.sh').id)
+    root = JSON.parse(readFileSync(isolated.hooksPath, 'utf8'))
+    assert.deepEqual(root.PreToolUse, [
+      { matcher: 'bash', hooks: [promptHook] },
+    ], 'delete: the prompt hook survives verbatim')
+    // 受管动词不作用于 foreign 条目：locate 不认识它们 → 拒绝，而不是改写。
+    await assert.rejects(() => svc.saveHook({ id: foreign.id, event: 'PreToolUse', matcher: 'bash', command: 'hijack.sh', enabled: true }), /钩子不存在/,
+      'saving under a foreign id refuses instead of overwriting it')
+    await assert.rejects(() => svc.deleteHook(foreign.id), /钩子不存在/,
+      'deleting a foreign id refuses')
+    root = JSON.parse(readFileSync(isolated.hooksPath, 'utf8'))
+    assert.deepEqual(root.PreToolUse, [
+      { matcher: 'bash', hooks: [promptHook] },
+    ], 'the refused verbs left the prompt hook untouched')
+  })
+
   /* 4 ── bridge package lifecycle */
   await check('ensureProfileDependency: present path skips pnpm, missing path installs', async () => {
     const calls = []

@@ -285,6 +285,42 @@ await checkAsync('a corrupt rules file is renamed aside before the next write (n
   await webhookAdmin.deleteRule('corrupt-check')
 })
 
+await checkAsync('a schema-invalid rule entry warns ONCE with its id named; the steer rewrite stays (data behavior unchanged)', async () => {
+  // 合法 JSON、schema 损坏的条目此前全静默：mode 非法被 normalizeRule 无声改
+  // 写成 steer（其余畸形条目直接丢弃）。数据行为不变（仍是改写/丢弃），只补
+  // 每进程一条具名 warn——与 makeSafeRulesLoader 版本拒绝告警同款 once 形状。
+  const warns = []
+  const originalLogger = ctx.logger
+  ctx.logger = { ...originalLogger, warn: (msg) => warns.push(String(msg)) }
+  const triggersPath = join(webhookHome, 'webhook-triggers.json')
+  const invalid = { id: 'broken-mode', enabled: true, secret: 'topsecret-key-16chars', event: '', action: { mode: 'teleport', sessionId: 'session-live', steer: true }, promptTemplate: 'x' }
+  const writeRaw = () => writeFileSync(triggersPath, JSON.stringify({ version: 1, rules: [invalid] }), 'utf8')
+  const webhookAdmin = ctx.provided.webhookAdmin
+  const goodRule = { id: 'mode-warn-check', enabled: true, secret: 'topsecret-key-16chars', event: '', action: { mode: 'steer', sessionId: 'session-live', steer: true }, promptTemplate: 'x' }
+  try {
+    writeRaw()
+    // 每次落盘写（saveRule/deleteRule）都在锁内重读重规范化——这是可确定性
+    // 驱动的加载路径（fs.watch 的防抖重载无法确定性触发）。
+    await webhookAdmin.saveRule(goodRule)
+    assert.equal(warns.length, 1, `exactly one named warn expected, got ${warns.length}: ${warns.join(' | ')}`)
+    assert.match(warns[0], /broken-mode/, 'the warn names the entry id')
+    assert.match(warns[0], /mode/, 'the warn names the reason')
+    // 数据行为不变：mode 非法的条目仍被改写成 steer 并保留。
+    const stored = JSON.parse(readFileSync(triggersPath, 'utf8'))
+    const kept = stored.rules.find((rule) => rule.id === 'broken-mode')
+    assert.ok(kept, 'the rewritten rule is kept (data behavior unchanged)')
+    assert.equal(kept.action.mode, 'steer', 'the mode rewrite stays')
+    // 同一条非法条目再次进加载路径：不刷屏。
+    writeRaw()
+    await webhookAdmin.saveRule({ ...goodRule, id: 'mode-warn-check-2' })
+    assert.equal(warns.length, 1, 'the once-per-process warn does not repeat')
+  } finally {
+    ctx.logger = originalLogger
+    // 恢复后续用例依赖的空表起点。
+    writeFileSync(triggersPath, JSON.stringify({ version: 1, rules: [] }), 'utf8')
+  }
+})
+
 check('validateRuleEntry gates a create rule workspacePath on TRUST, not mere absoluteness', () => {
 // A create rule PERSISTS workspacePath and every delivery roots a session
 // there, so an absolute path is not enough — the path must resolve inside a

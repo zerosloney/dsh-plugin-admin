@@ -131,6 +131,20 @@ check('entryDisabled ignores NESTED disabled keys (toggle misjudgment regression
     'insert-shape entry flag wins over the deeper nested one')
 })
 
+check('entryOpenAt fixes the block key indent on its FIRST mapping key — a nested openAt BEFORE the own key never reads', () => {
+  // entryOwnKeyIndents 同款规则：首个自身键缩进定型、更深一律嵌套。探针案例：
+  // 嵌套 openAt 在自身键之前出现时，旧的 startsWith 扫描把它读成自身值，
+  // searchEnable 据此误报 present 而不写真实键——用户被告知已启用、重启后仍是关的。
+  const entryLines = ['- id: r', '  config:', '    nested:', '      openAt: first-search', '    openAt: "never"']
+  assert.equal(entryOpenAt(entryLines), 'never', 'the nested openAt that appears first is payload; the own openAt reads')
+  // 全块只有嵌套 openAt → 不是自身键，读作 undefined。
+  assert.equal(entryOpenAt(['- id: r', '  config:', '    nested:', '      openAt: first-search']), undefined,
+    'a block whose only openAt is nested under another key has none')
+  // 首个映射键定型对手改的更深块键缩进同样成立（YAML 保证），照读自身值。
+  assert.equal(entryOpenAt(['- id: r', '  config:', '      openAt: never']), 'never',
+    'a hand-edited deeper block key indent is fixed by its first mapping key and reads')
+})
+
 check('canonical block builders match the official overlay shapes', () => {
   assert.deepEqual(buildSearchOverrideBlockLines('C:/x/sessions-search-index.sqlite'), [
     '- id: session-query-sqlite',
@@ -282,6 +296,26 @@ await checkAsync('searchEnable normalizes an openAt: never override in place, ke
   assert.ok(lines.includes('        openAt: first-search'), 'openAt flipped in place')
   assert.ok(text.includes('- id: mcp-x') && text.includes('- id: mcp-y'), 'insert siblings intact')
   assert.ok(!text.includes(':memory:'), 'old memory path removed')
+})
+
+await checkAsync('searchEnable does not misreport present when a nested openAt shadows the own key', async () => {
+  // 旧读法把先出现的嵌套 openAt: first-search 当自身值 → 误报 present 不重写。
+  // 自身键是 never，必须走 enabled 重写，真实键落 first-search。
+  writeFileSync(patchPath, [
+    '- id: session-query-sqlite',
+    '  config:',
+    '    nested:',
+    '      openAt: first-search',
+    '    openAt: "never"',
+  ].join('\n') + '\n', 'utf8')
+  const result = await ctx.provided.overlayAdmin.searchEnable()
+  assert.equal(result.state, 'enabled', `the row's OWN openAt is never — it must rewrite, not report present (got ${JSON.stringify(result)})`)
+  const lines = readPatch().split('\n')
+  assert.ok(lines.includes('    openAt: first-search'), 'the own openAt flipped to first-search at the block key indent')
+  assert.ok(lines.includes('      openAt: first-search'), 'the nested payload openAt survives as user data')
+  // 重跑幂等：改写后的行自身 openAt 已是 first-search → present。
+  const again = await ctx.provided.overlayAdmin.searchEnable()
+  assert.equal(again.state, 'present', 'the rewritten row is now recognized as present (no infinite rewrite)')
 })
 
 await checkAsync('searchEnable replaces the [] placeholder instead of appending below it', async () => {

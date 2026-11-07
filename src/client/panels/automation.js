@@ -824,7 +824,7 @@ export function WebhookRender(view, actions) {
           ),
           createElement('span', { className: 'card-actions' },
             createElement(UiButton, { variant: 'outline', size: 'sm', onClick: function (/** @type {ClickEventLike} */ e) { e.stopPropagation(); actions.openEditor(rule) } }, dshT('编辑')),
-            createElement(UiButton, { variant: 'outline', size: 'sm', onClick: function (/** @type {ClickEventLike} */ e) { e.stopPropagation(); actions.testRule(rule.id) }, title: dshT('会真实注入消息到目标会话') }, dshT('🧪 触发测试')),
+            createElement(UiButton, { variant: 'outline', size: 'sm', disabled: view.busy, onClick: function (/** @type {ClickEventLike} */ e) { e.stopPropagation(); actions.testRule(rule.id) }, title: dshT('会真实注入消息到目标会话') }, dshT('🧪 触发测试')),
             createElement(UiButton, {
               variant: 'outline',
               size: 'sm',
@@ -838,7 +838,7 @@ export function WebhookRender(view, actions) {
             createElement('span', { className: 'confirm-text' }, dshT('确定删除规则「'), rule.id, '」？'),
             createElement('span', { className: 'confirm-actions' },
               createElement(UiButton, { variant: 'outline', size: 'sm', onClick: function () { actions.patch({ confirmId: null }) } }, dshT('取消')),
-              createElement(UiButton, { variant: 'outline', size: 'sm',
+              createElement(UiButton, { variant: 'outline', size: 'sm', disabled: view.busy,
               className: 'danger-solid', onClick: function () { actions.deleteRule(rule.id) } }, dshT('删除')),
             ))
           : null,
@@ -1157,7 +1157,7 @@ export function CronRender(view, actions) {
               }),
             ),
             createElement(UiButton, { variant: 'primary', size: 'sm', onClick: function (/** @type {ClickEventLike} */ e) { e.stopPropagation(); actions.openEditor(task) } }, dshT('编辑')),
-            createElement(UiButton, { variant: 'primary', size: 'sm', onClick: function (/** @type {ClickEventLike} */ e) { e.stopPropagation(); actions.runNow(task.id) }, title: dshT('立即触发一次（会真实注入消息/新建会话）') }, dshT('▶ 立即触发')),
+            createElement(UiButton, { variant: 'primary', size: 'sm', disabled: view.busy, onClick: function (/** @type {ClickEventLike} */ e) { e.stopPropagation(); actions.runNow(task.id) }, title: dshT('立即触发一次（会真实注入消息/新建会话）') }, dshT('▶ 立即触发')),
             createElement(UiButton, {
               variant: 'outline',
               size: 'sm',
@@ -1171,7 +1171,7 @@ export function CronRender(view, actions) {
             createElement('span', { className: 'confirm-text' }, dshT('确定删除任务「'), task.id, '」？'),
             createElement('span', { className: 'confirm-actions' },
               createElement(UiButton, { variant: 'outline', size: 'sm', onClick: function () { actions.patch({ confirmId: null }) } }, dshT('取消')),
-              createElement(UiButton, { variant: 'outline', size: 'sm',
+              createElement(UiButton, { variant: 'outline', size: 'sm', disabled: view.busy,
               className: 'danger-solid', onClick: function () { actions.deleteTask(task.id) } }, dshT('删除')),
             ))
           : null,

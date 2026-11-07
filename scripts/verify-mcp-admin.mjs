@@ -12,6 +12,7 @@
  */
 
 import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -22,7 +23,7 @@ const here = dirname(fileURLToPath(import.meta.url))
 
 const { applyMcpAdmin } = await import(new URL('../lib/mcp-admin.js', import.meta.url).href)
 const { createAuditLog } = await import(new URL('../lib/audit-log.js', import.meta.url).href)
-const { validateMcpConfig } = await import(new URL('../lib/mcp-probe.js', import.meta.url).href)
+const { probeMcpServer, validateMcpConfig } = await import(new URL('../lib/mcp-probe.js', import.meta.url).href)
 
 let failures = 0
 async function check(name, fn) {
@@ -267,7 +268,8 @@ await check('hot-apply matches the fiber by its LIVE config after a rename (entr
     baseUrl: pathToFileURL(join(profileDir, 'node_modules', 'dsh-plugin-admin')).href,
     logger: { info: () => {}, warn: () => {}, error: () => {} },
     get: () => undefined,
-    registry: { entries: () => [['dsh-mcp-client', { name: 'dsh-mcp-client', fibers: [fiber] }]] },
+    // registry 名用宿主真注册名（导出的 name），不是包名。
+    registry: { entries: () => [['mcp-client', { name: 'mcp-client', fibers: [fiber] }]] },
     provide: (key, service) => { ctx.provided ??= {}; ctx.provided[key] = service },
     effect: (fn) => fn(),
   }
@@ -287,6 +289,86 @@ await check('hot-apply matches the fiber by its LIVE config after a rename (entr
     assert.equal(updates[0].cfg.serverName, 'renamed-server', 'the update carries the saved config')
   } finally {
     rmSync(home, { recursive: true, force: true })
+  }
+})
+
+await check('hot-apply matches the fiber under the HOST runtime name mcp-client (the exported const name)', async () => {
+  // 宿主运行时注册名是 mcp-client 包**导出的** name（mcp-client/src/index.ts
+  // `export const name = 'mcp-client'`），不是包名——真宿主 registry 里根本没
+  // 有 'dsh-mcp-client' 这个名字，旧匹配集让 fibers 恒空、热应用永远失配。
+  const home = mkdtempSync(join(tmpdir(), 'mcp-admin-hotapply-'))
+  const profileDir = join(home, 'profiles', 'web-fixture')
+  mkdirSync(join(profileDir, 'node_modules', 'dsh-plugin-admin'), { recursive: true })
+  writeFileSync(join(profileDir, 'package.json'), JSON.stringify({ name: 'profile-fixture', dependencies: { '@deepseek-ai/dsh-mcp-client': '0.0.0' } }, null, 2))
+  let tail = Promise.resolve()
+  const enqueue = (op) => { const run = tail.then(op, op); tail = run.catch(() => {}); return run }
+  const updates = []
+  const fiber = {
+    config: { serverName: 'original-server' },
+    update: async (cfg, noSave) => { updates.push({ cfg, noSave }) },
+  }
+  const ctx = {
+    baseUrl: pathToFileURL(join(profileDir, 'node_modules', 'dsh-plugin-admin')).href,
+    logger: { info: () => {}, warn: () => {}, error: () => {} },
+    get: () => undefined,
+    registry: { entries: () => [['mcp-client', { name: 'mcp-client', fibers: [fiber] }]] },
+    provide: (key, service) => { ctx.provided ??= {}; ctx.provided[key] = service },
+    effect: (fn) => fn(),
+  }
+  const audit = createAuditLog({ path: join(home, 'admin-audit.jsonl'), enqueue, logger: ctx.logger })
+  applyMcpAdmin(ctx, { enqueue, audit })
+  const patchPath = join(profileDir, 'cordis.patch.yml')
+  writeFileSync(patchPath, mcpInsertEntryLines('hot-entry', 'original-server').join('\n') + '\n', 'utf8')
+  try {
+    const result = await ctx.provided.mcpAdmin.upsert({
+      id: 'hot-entry',
+      config: { transport: 'stdio', serverName: 'renamed-server', command: 'node' },
+    })
+    assert.equal(result.ok, true, 'the save succeeds')
+    assert.equal(result.hotApplied, true, `the fiber is found under the host runtime name (hotApplied:false before the fix), got reason: ${result.hotReason}`)
+    assert.equal(updates.length, 1, 'fiber.update ran exactly once')
+    assert.equal(updates[0].noSave, true, 'the update rides noSave (the plugin authored the row)')
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+await check('hot-apply still matches the LEGACY registry spellings (old builds that registered by package name)', async () => {
+  for (const legacyName of ['dsh-mcp-client', '@deepseek-ai/dsh-mcp-client']) {
+    const home = mkdtempSync(join(tmpdir(), 'mcp-admin-hotapply-'))
+    const profileDir = join(home, 'profiles', 'web-fixture')
+    mkdirSync(join(profileDir, 'node_modules', 'dsh-plugin-admin'), { recursive: true })
+    writeFileSync(join(profileDir, 'package.json'), JSON.stringify({ name: 'profile-fixture', dependencies: { '@deepseek-ai/dsh-mcp-client': '0.0.0' } }, null, 2))
+    let tail = Promise.resolve()
+    const enqueue = (op) => { const run = tail.then(op, op); tail = run.catch(() => {}); return run }
+    const updates = []
+    const fiber = {
+      config: { serverName: 'original-server' },
+      update: async (cfg, noSave) => { updates.push({ cfg, noSave }) },
+    }
+    const ctx = {
+      baseUrl: pathToFileURL(join(profileDir, 'node_modules', 'dsh-plugin-admin')).href,
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+      get: () => undefined,
+      registry: { entries: () => [[legacyName, { name: legacyName, fibers: [fiber] }]] },
+      provide: (key, service) => { ctx.provided ??= {}; ctx.provided[key] = service },
+      effect: (fn) => fn(),
+    }
+    const audit = createAuditLog({ path: join(home, 'admin-audit.jsonl'), enqueue, logger: ctx.logger })
+    applyMcpAdmin(ctx, { enqueue, audit })
+    const patchPath = join(profileDir, 'cordis.patch.yml')
+    writeFileSync(patchPath, mcpInsertEntryLines('hot-entry', 'original-server').join('\n') + '\n', 'utf8')
+    try {
+      const result = await ctx.provided.mcpAdmin.upsert({
+        id: 'hot-entry',
+        config: { transport: 'stdio', serverName: 'renamed-server', command: 'node' },
+      })
+      assert.equal(result.ok, true, `[${legacyName}] the save succeeds`)
+      assert.equal(result.hotApplied, true, `[${legacyName}] the legacy spelling still finds the fiber, got reason: ${result.hotReason}`)
+      assert.equal(updates.length, 1, `[${legacyName}] fiber.update ran exactly once`)
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
   }
 })
 
@@ -404,6 +486,101 @@ await check('trailing comments on name/serverName rows neither hide an entry nor
     assert.ok(/command: "npx"/.test(fx.readPatch()), 'the edit landed')
   } finally {
     fx.cleanup()
+  }
+})
+
+await check('streamable-http probe sends notifications/initialized between initialize and the follow-ups', async () => {
+  // MCP 生命周期：initialize 应答后、任何后续请求前，客户端必须发
+  // notifications/initialized（stdio 分支一直发，真实 SDK 客户端同样）。
+  // 校验会话状态的严格服务端会拒绝跳过它的 ping/tools/list——探测曾因此
+  // 报「测试连接失败」而真实挂载能过，误导用户删除可用 server。
+  const seen = []
+  const server = createServer((req, res) => {
+    let raw = ''
+    req.on('data', (chunk) => { raw += chunk })
+    req.on('end', () => {
+      let message = null
+      try { message = JSON.parse(raw) } catch { /* 非 JSON 请求体按无 method 记录 */ }
+      seen.push(typeof message?.method === 'string' ? message.method : '(no method)')
+      if (message?.method === 'initialize') {
+        res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 'probe-fixture-session' })
+        res.end(JSON.stringify({
+          jsonrpc: '2.0', id: 1,
+          result: { protocolVersion: '2025-06-18', capabilities: {}, serverInfo: { name: 'fixture', version: '0.0.0' } },
+        }))
+        return
+      }
+      if (message?.id !== undefined && message?.method === 'tools/list') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { tools: [{ name: 'echo', inputSchema: { type: 'object' } }] } }))
+        return
+      }
+      // 其余（notifications/initialized、ping）：通知无应答 → 202 空体；ping 按 JSON-RPC 回。
+      if (message?.method === 'ping') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: {} }))
+        return
+      }
+      res.writeHead(202)
+      res.end()
+    })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  const url = `http://127.0.0.1:${address.port}/mcp`
+  try {
+    const probe = await probeMcpServer({ transport: 'streamable-http', serverName: 'fixture', url })
+    assert.equal(probe.ok, true, `probe succeeds against a compliant server: ${JSON.stringify(probe)}`)
+    assert.equal(probe.toolCount, 1, 'the tool roster still lands')
+    assert.deepEqual(seen, ['initialize', 'notifications/initialized', 'ping', 'tools/list'],
+      `the lifecycle notification rides between initialize and the follow-ups, got ${JSON.stringify(seen)}`)
+    assert.equal(probe.initializedNoticeError, undefined, 'a compliant server leaves no notice diagnostic')
+  } finally {
+    server.closeAllConnections?.()
+    await new Promise((resolve) => server.close(resolve))
+  }
+})
+
+await check('streamable-http probe tolerates a notifications/initialized failure as a diagnostic, not a failure', async () => {
+  const server = createServer((req, res) => {
+    let raw = ''
+    req.on('data', (chunk) => { raw += chunk })
+    req.on('end', () => {
+      let message = null
+      try { message = JSON.parse(raw) } catch { /* ignore */ }
+      if (message?.method === 'initialize') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          jsonrpc: '2.0', id: 1,
+          result: { protocolVersion: '2025-06-18', capabilities: {}, serverInfo: { name: 'fixture', version: '0.0.0' } },
+        }))
+        return
+      }
+      if (message?.method === 'notifications/initialized') {
+        res.writeHead(500)
+        res.end('boom')
+        return
+      }
+      if (message?.method === 'tools/list') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { tools: [] } }))
+        return
+      }
+      res.writeHead(202)
+      res.end()
+    })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  const url = `http://127.0.0.1:${address.port}/mcp`
+  try {
+    const probe = await probeMcpServer({ transport: 'streamable-http', serverName: 'fixture', url })
+    assert.equal(probe.ok, true, `the notice failure is NOT fatal: ${JSON.stringify(probe)}`)
+    assert.match(String(probe.initializedNoticeError || ''), /notifications\/initialized/,
+      'the failure lands in the probe diagnostics')
+  } finally {
+    server.closeAllConnections?.()
+    await new Promise((resolve) => server.close(resolve))
   }
 })
 

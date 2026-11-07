@@ -117,6 +117,57 @@ await check('a timeout and a missing binary both resolve instead of throwing', a
   assert.equal(missing.code, null)
 })
 
+// The timeout path must be a LADDER, not a single lever: `kill()` is SIGTERM on
+// POSIX and a child that ignores it never emits 'close', so the promise would
+// pend forever (fileStats/gitDiff hanging past the caller's budget). Real
+// processes can't fake this on Windows (no signal semantics), so both checks
+// below drive the spawnFn seam with a fake child whose kill() records the
+// signal sequence and only dies on the signal it cannot ignore.
+await check('a child that ignores SIGTERM is escalated to SIGKILL, and the promise settles', async () => {
+  const signals = []
+  const fakeSpawn = () => {
+    const child = new EventEmitter()
+    child.kill = (/** @type {string|undefined} */ signal) => {
+      signals.push(signal ?? 'SIGTERM')
+      if (signal === 'SIGKILL') child.emit('close', null)   // SIGKILL is unignorable: death follows
+    }
+    return child
+  }
+  const started = Date.now()
+  const outcome = await withBudget(
+    runCommandCaptured('ignores-sigterm', [], { timeoutMs: 100, spawnFn: fakeSpawn }),
+    8_000,
+    'the escalated child',
+  )
+  assert.equal(outcome.timedOut, true, 'the kill stays attributable as a timeout')
+  assert.equal(outcome.code, null, 'a killed-by-timeout child keeps the null-code shape')
+  assert.deepEqual(signals, ['SIGTERM', 'SIGKILL'], `SIGTERM first, then the escalation (got ${JSON.stringify(signals)})`)
+  assert.ok(Date.now() - started < 5_000, `settles promptly after the escalation (took ${Date.now() - started}ms)`)
+})
+
+await check('a lost close even after SIGKILL cannot hang the promise (fabricated close)', async () => {
+  const signals = []
+  const fakeSpawn = () => {
+    const child = new EventEmitter()
+    child.kill = (/** @type {string|undefined} */ signal) => {
+      signals.push(signal ?? 'SIGTERM')   // wedged: ignores everything, never emits close
+    }
+    return child
+  }
+  const started = Date.now()
+  const outcome = await withBudget(
+    runCommandCaptured('wedged', [], { timeoutMs: 100, spawnFn: fakeSpawn }),
+    10_000,
+    'the wedged child',
+  )
+  assert.equal(outcome.timedOut, true, 'the fallback resolves with the timeout attribution')
+  assert.equal(outcome.code, null, 'the fabricated close keeps the null-code shape')
+  assert.equal(outcome.failed, false, 'a timeout close is a result, not a spawn failure')
+  assert.ok(signals.includes('SIGKILL'), `the escalation still ran (got ${JSON.stringify(signals)})`)
+  const elapsed = Date.now() - started
+  assert.ok(elapsed < 5_000, `the fallback budget actually bounds the wait (took ${elapsed}ms)`)
+})
+
 console.log('killProcessTree:')
 
 await check('the tree kill is non-blocking and never throws', () => {

@@ -1258,7 +1258,11 @@ const brokenCtx = {
 let unarchiveWarned = false
 brokenCtx.logger.warn = () => { unarchiveWarned = true }
 apply(brokenCtx)
-assert.equal(unarchiveWarned, true, 'mount warns about the missing unarchive verb instead of failing')
+// The seam report is deferred to the FIRST sessionAdmin call (a mount-time
+// probe misreports sibling rows that have not gone active yet — see
+// mountSurface), so this read is what fires it.
+await brokenCtx.provided.sessionAdmin.list()
+assert.equal(unarchiveWarned, true, 'the first-use seam report warns about the missing unarchive verb instead of failing')
 await assert.doesNotReject(
  () => brokenCtx.provided.sessionAdmin.deleteSession('session-archived'),
  'deleteSession succeeds when the registry lacks unarchiveSession (cleanup skips, no raw TypeError)',
@@ -1270,12 +1274,14 @@ await assert.rejects(
 )
 
 
-/* --------- apply() probes the persistence seam at mount ---------
+/* --------- apply() probes the persistence seam, deferred to first use ---------
  * A dsh build that drops a member (list / stat / open) must NOT take the whole
  * plugin down: apply() warns once and leaves the session-admin namespace
  * failing loudly per call. It used to THROW here, which turned one moved member
  * into "the whole plugin does not load" — the exact contradiction this release
- * removed (inject is empty now; see lib/host-seams.js).
+ * removed (inject is empty now; see lib/host-seams.js). The report evaluates at
+ * the FIRST sessionAdmin call (mount-time probing misreports sibling rows that
+ * have not gone active yet), so list() below is what fires it.
  */
 const brokenPersistenceWarnings = []
 const brokenPersistenceCtx = {
@@ -1307,9 +1313,11 @@ const brokenPersistenceCtx = {
 }
 apply(brokenPersistenceCtx)
 assert.ok(brokenPersistenceCtx.provided?.sessionAdmin, 'a partial persistence face still mounts the plugin (per-panel degrade, not a mount failure)')
+// The seam report is deferred to the first sessionAdmin call (see mountSurface).
+await brokenPersistenceCtx.provided.sessionAdmin.list()
 assert.ok(
   brokenPersistenceWarnings.some((message) => /session persistence missing members \[stat\]/.test(message)),
-  'the mount-time warning names the missing member',
+  'the first-use seam report names the missing member',
 )
 const { requireSeamMembers } = await import(new URL('../lib/host-seams.js', import.meta.url).href)
 const fencedPersistence = requireSeamMembers(brokenPersistenceCtx, 'sessionPersistence', ['list', 'stat', 'open'], 'session-admin')
@@ -1318,6 +1326,70 @@ await assert.rejects(
   /missing member "stat"/,
   'the call site names the missing member instead of throwing a bare TypeError on undefined',
 )
+
+/* --------- requireSeamMembers: present members pass through untouched ---------
+ * The fence's own documentation promises "Present members pass through
+ * untouched", but the old proxy swapped ANY non-function member — including
+ * ones the service actually has — for a throwing function, and missing members
+ * masqueraded as functions (typeof proxy.stat === 'function' was true for a
+ * gap). Only the members of the required list that are genuinely ABSENT may be
+ * fenced, and the named error fires on ACCESS to exactly those.
+ */
+{
+  const dataCtx = {
+    get(name) {
+      return name === 'sessionPersistence'
+        ? {
+            list: async () => [],
+            stat: async () => undefined,
+            // open deliberately missing — the fenced member.
+            version: 3,
+          }
+        : undefined
+    },
+  }
+  const fenced = requireSeamMembers(dataCtx, 'sessionPersistence', ['list', 'stat', 'open'], 'session-admin')
+  assert.equal(fenced.version, 3, 'a present non-function member is readable through the fence, not swapped for a thrower')
+  assert.equal(typeof fenced.list, 'function', 'present required members stay callable through the fence')
+  assert.throws(() => fenced.open, /missing member "open"/, 'an absent required member throws the named error on ACCESS (no function masquerade)')
+  // Same contract when the service carries NO required members at all and the
+  // feature needs a data-shaped member: present = pass through.
+  const objectCtx = { get: (name) => (name === 'svc' ? { handle: { dispose() {} } } : undefined) }
+  const objectFence = requireSeamMembers(objectCtx, 'svc', ['handle'], 'feature-x')
+  assert.equal(typeof objectFence.handle.dispose, 'function', 'a present data-shaped required member passes through untouched')
+}
+
+/* --------- computeFileStats: a persistence stat() throw is payload-level ---------
+ * The dock polls fileStats on a cadence; a transient persistence I/O failure
+ * used to turn EVERY poll into a rejected RPC. The delete path already
+ * established the honest contract (a thrown read ≠ a missing session), so the
+ * poll path degrades to the same payload shape the git-failure branch uses:
+ * zeroed counts + a non-empty `error` (the dock hides the segment), and
+ * `missing` stays false — "cannot confirm" is not "does not exist".
+ */
+{
+  const boomCtx = {
+    logger: { info: () => {}, warn: () => {}, error: () => {} },
+    baseUrl: pathToFileURL(join(here, '..')).href,
+    provided: {},
+    provide: function (key, service) { this.provided[key] = service },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') globalEffectDisposers.push(d) },
+    get: function (name) { return this[name] },
+    on: (name, fn) => () => {},
+    typert: { register: () => () => {} },
+    workspaceRegistry: { list: () => [], archivedSessionIds: [], unarchiveSession: async () => {} },
+    sessionPersistence: {
+      list: async () => [],
+      stat: async () => { throw new Error('simulated transient persistence I/O failure') },
+      open: async () => ({ read: async () => [], close: async () => {} }),
+    },
+  }
+  apply(boomCtx)
+  const stats = await boomCtx.provided.sessionAdmin.fileStats('session-boom')
+  assert.equal(typeof stats.error === 'string' && stats.error !== '', true, 'a stat() throw degrades to a non-empty payload error, not a rejected RPC')
+  assert.notEqual(stats.missing, true, '"cannot confirm" is not "does not exist" (missing stays false)')
+  assert.deepEqual([stats.files, stats.added, stats.removed, stats.changed], [0, 0, 0, []], 'counts stay zeroed for the dock hide-the-segment contract')
+}
 
 /* -------- CLI / headless: no workspaceRegistry, plugin still mounts --------
  * `@deepseek-ai/dsh-workspace` is a web-app-only row, so a hard inject would
@@ -2521,6 +2593,72 @@ await assert.rejects(
 )
 assert.ok(existsSync(noHandleDir), 'no-handle failure leaves the log directory intact')
 
+/* ---------- closeSession: the agents row going active AFTER the mount ----------
+ * mountSurface runs in the typert child fiber and cordis only guarantees
+ * typert there, so ctx.get('agents') can answer undefined at mount. The capture
+ * used to solidify that answer into a PERMANENT stub — every later online
+ * close read "restart dsh, then delete" even after agents went active. The
+ * lazy capture must re-probe at each use, install the real wrapper on first
+ * sight (and keep working from then on), so handles minted after the install
+ * tear down through the official dispose chain. The registries here are
+ * deliberately NOT recoverable (no store/detachEntered face), isolating the
+ * capture as the only working path.
+ */
+{
+  const lateHeader = { id: 'session-late-agents', cwd: 'E:/nowhere', createdAt: 1 }
+  const lateDir = sessionLogDirFor(lateHeader)
+  rmSync(lateDir, { recursive: true, force: true })
+  mkdirSync(lateDir, { recursive: true })
+  writeFileSync(join(lateDir, 'session.jsonl.zstd'), '{}\n')
+  const lateLive = new Map()
+  const lateDisposeCalls = []
+  const lateHolder = { agents: undefined }
+  const lateHandle = { agent: { id: 'session-late-agents' }, dispose: async () => { lateDisposeCalls.push('session-late-agents') } }
+  const lateAgents = {
+    resume: async () => { lateLive.set('session-late-agents', { id: 'session-late-agents' }); return lateHandle },
+    create: async () => { throw new Error('not used') },
+  }
+  const lateCtx = {
+    logger: { info: () => {}, warn: () => {}, error: () => {} },
+    baseUrl: pathToFileURL(join(here, '..')).href,
+    provided: {},
+    provide: function (key, service) { this.provided[key] = service },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') globalEffectDisposers.push(d) },
+    get: function (name) { return (name === 'sessions'
+      ? { get: (id) => lateLive.get(id) }
+      : name === 'agents'
+        ? lateHolder.agents
+        : undefined) || this[name] },
+    on: (name, fn) => () => {},
+    typert: { register: () => () => {} },
+    sessionPersistence: {
+      list: async () => [{ header: lateHeader, revision: 'r' }],
+      stat: async (id) => (id === 'session-late-agents' ? { header: lateHeader, revision: 'r', sizeBytes: 3 } : undefined),
+      open: async () => ({ read: async () => [], close: async () => {} }),
+    },
+  }
+  apply(lateCtx)
+  // Mount happened without agents; the row then goes active ("agents 后到").
+  // The first close of a live session probes (nothing capturable yet, recovery
+  // unavailable) and honestly refuses — but the probe must have installed the
+  // real wrapper for everything after.
+  lateHolder.agents = lateAgents
+  await lateAgents.resume({ resumeSessionId: 'session-late-agents' })
+  await assert.rejects(
+    () => lateCtx.provided.sessionAdmin.closeSession('session-late-agents'),
+    /not captured/,
+    'a handle minted before any capture use still degrades honestly (no silent pretend-delete)',
+  )
+  // The wrapper is installed now: a handle minted AFTER the install is
+  // captured, and its online close goes through the official dispose chain —
+  // no more permanent "restart dsh" for the whole deployment.
+  const mintedAfter = await lateAgents.resume({ resumeSessionId: 'session-late-agents' })
+  assert.equal(mintedAfter, lateHandle, 'the late install wraps agents.resume (handles minted after it are captured)')
+  await lateCtx.provided.sessionAdmin.closeSession('session-late-agents')
+  assert.deepEqual(lateDisposeCalls, ['session-late-agents'], 'the online close disposes through the late-installed capture (no permanent restart-required)')
+  assert.ok(!existsSync(lateDir), 'the online close still removes the artifacts')
+}
+
 /* ---------- closeSession: live session opened before the host half mounted ----------
  * The capture map only holds handles minted after this plugin mounted, but a
  * session that was already live at that moment (boot restore, plugin re-mount)
@@ -2962,6 +3100,24 @@ const retainedRow = retainedReport.rows.find((row) => row.id === 'session-live')
 assert.equal(retainedRow.deleted, true, 'a vanished protected session is flagged deleted by the read')
 assert.equal(retainedRow.input, 1500, 'and keeps the observer-owned totals')
 assert.equal(retainedReport.retained, 1)
+
+// The official usageOf (token-meter usage-projection.ts) reads an
+// assistant/message's `data.usage` OR its stream's last raw `usage` chunk,
+// and an assistant/attempt's stream only (the attempt type has no usage
+// field of its own). The observer must mirror that, or a failed-then-retried
+// attempt's tokens — and any message whose adapter only reported usage
+// in-stream — never reach the ledger (and with the row observer-protected,
+// no later read can correct the undercount).
+emitSession('session/created', { id: 'session-attempt', firstLiveSeq: 0, header: { id: 'session-attempt', cwd: 'E:/Demo/attempt-project', createdAt: 2 } })
+emitSession('session/event', { id: 'session-attempt' }, { type: 'assistant/attempt', seq: 4, data: { turn: 2, step: 1, stream: [{ type: 'chunk', time: 1, chunk: { type: 'usage', usage: { inputTokens: 300, outputTokens: 30, cacheReadTokens: 3, cacheWriteTokens: 1 } } }] } })
+emitSession('session/event', { id: 'session-attempt' }, { type: 'assistant/message', seq: 5, data: { turn: 2, step: 2, stream: [{ type: 'chunk', time: 2, chunk: { type: 'usage', usage: { inputTokens: 500, outputTokens: 50, cacheReadTokens: 5, cacheWriteTokens: 2 } } }] } })
+emitSession('session/disposed', { id: 'session-attempt' })
+await new Promise((resolve) => setTimeout(resolve, 60))
+const attemptRow = readLedger().find((entry) => entry.id === 'session-attempt')
+assert.ok(attemptRow !== undefined, 'the attempt-bearing session lands in the ledger')
+assert.equal(attemptRow.input, 800, `the attempt's stream usage AND the message's stream-tail usage both fold, got ${JSON.stringify(attemptRow?.input)}`)
+assert.equal(attemptRow.output, 80, '…output too')
+assert.equal(attemptRow.assistantMsgs, 1, 'an attempt is not an assistant message — only the message counts')
 // Close the ledger section: restore the shared temp home and drop the private
 // one. (Deletion is best-effort for the same reason as removeTreeWithLinks —
 // a shimmed fs may refuse, and a leftover temp dir is not a gate failure.)
@@ -3591,6 +3747,63 @@ assert.ok(typeof defaultRegistry === 'string' && defaultRegistry.startsWith('htt
   rmSync(probeProfile, { recursive: true, force: true })
 }
 
+// reconcileBundles: the Host platform gate (host parity — the plugin-manager's
+// reconcile runs assertBundlePlatform before a new dependency joins, and
+// app-boot's loadProfileDirectory SKIPS an unsupported bundle at every start).
+// Without the gate, a deployment without pluginManager installs a
+// `platforms: ['linux']` bundle on win32: the panel collects it and shows
+// "enabled" while the next host start skips the layer — opposite truths. Host
+// assertBundlePlatform semantics (bundle-platform.ts): field omitted = every
+// platform; non-array / empty / non-Node-name entries = malformed (throws);
+// names compare exactly (lowercase Node platform strings).
+{
+  const mod = await import(new URL('../lib/plugin-admin.js', import.meta.url).href)
+  const platformProfile = join(here, '../.host-check-tmp/bundle-platform-profile')
+  rmSync(platformProfile, { recursive: true, force: true })
+  mkdirSync(join(platformProfile, 'node_modules'), { recursive: true })
+  const writePlatformPkg = (name, platforms) => {
+    const dir = join(platformProfile, 'node_modules', name)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({
+      name, version: '1.0.0', type: 'module',
+      dsh: { bundle: { patch: './cordis.patch.yml', ...(platforms === undefined ? {} : { platforms }) } },
+    }, null, 2), 'utf8')
+  }
+  writePlatformPkg('dsh-platform-ok', [process.platform])
+  writePlatformPkg('dsh-linux-only', ['linux'])
+  writeFileSync(join(platformProfile, 'package.json'), JSON.stringify({
+    dependencies: { 'dsh-platform-ok': '^1.0.0', 'dsh-linux-only': '^1.0.0' },
+    dsh: { profile: { bundles: [] } },
+  }, null, 2), 'utf8')
+  const outcome = mod.reconcileBundles(platformProfile)
+  const platformReconciled = JSON.parse(readFileSync(join(platformProfile, 'package.json'), 'utf8'))
+  assert.ok(!platformReconciled.dsh.profile.bundles.includes('dsh-linux-only'),
+    'a bundle whose platforms exclude the running Host is NOT collected')
+  assert.ok(platformReconciled.dsh.profile.bundles.includes('dsh-platform-ok'),
+    'a bundle declaring the running platform still joins')
+  assert.deepEqual(outcome.unsupported,
+    [`dsh-linux-only: Bundle supports Host platforms linux; the DSH Host is running ${process.platform}`],
+    'the refusal carries the host-same UnsupportedBundlePlatformError sentence')
+  assert.equal(
+    mod.activationRejectionDiagnostic(outcome.unsupported),
+    `\ndsh: bundle activation rejected: dsh-linux-only: Bundle supports Host platforms linux; the DSH Host is running ${process.platform}\ndsh: installed dependencies remain; bundle selection is unchanged. Use a supported Host or remove the unwanted dependencies with 'dsh plugin remove <package>'.\n`,
+    'the install result carries the host-same bundle-activation-rejected diagnostic',
+  )
+  // A platform-unsupported bundle that somehow got listed earlier stays
+  // listed (host reconcile keeps existing entries; startup skips them) —
+  // the gate fires at JOIN time only.
+  writeFileSync(join(platformProfile, 'package.json'), JSON.stringify({
+    dependencies: { 'dsh-platform-ok': '^1.0.0', 'dsh-linux-only': '^1.0.0' },
+    dsh: { profile: { bundles: ['dsh-linux-only'] } },
+  }, null, 2), 'utf8')
+  const keepOutcome = mod.reconcileBundles(platformProfile)
+  const keepReconciled = JSON.parse(readFileSync(join(platformProfile, 'package.json'), 'utf8'))
+  assert.ok(keepReconciled.dsh.profile.bundles.includes('dsh-linux-only'),
+    'an already-listed bundle is not pruned by the join-time gate (host reconcile keeps existing entries)')
+  assert.deepEqual(keepOutcome.unsupported, [], 'no new denial for an already-listed bundle')
+  rmSync(platformProfile, { recursive: true, force: true })
+}
+
 // ---------------------------------------------------------------------------
 // Regression vectors for the review-fix pure helpers: semver prerelease
 // ordering, YAML inline-comment stripping, the frontmatter closing delimiter,
@@ -3726,6 +3939,71 @@ try {
   assert.ok(trail.count >= added.length, 'the reader reports a trail size covering the new entries')
 }
 
+/* ------- mount-time lazy profileDir: a baseUrl-less host still mounts ------
+ * lib/index.js's mountSurface contract: a host without ctx.baseUrl only loses
+ * the profile WRITES — the whole RPC surface still registers (the comment
+ * above cachedProfileDir promises exactly this shape). overlay / mcp / plugin
+ * / command-hook / webhook admin each used to resolve profileDirOf(ctx.baseUrl)
+ * eagerly in their apply(), so one missing baseUrl threw inside the
+ * `ctx.inject(['typert'], …)` callback and took down the ENTIRE surface.
+ * Now every one of the five resolves lazily on first use, and the failure is
+ * the named `profileDirUnavailable` error — the same presentation as a
+ * seam-missing requireSeam error — surfaced by the first profile-dependent
+ * RPC instead of the mount.
+ */
+{
+  // (c) the resolver itself: a missing/blank/non-string anchor is a NAMED
+  // error. The old tail did `String(undefined)` = 'undefined' → dirname '.' →
+  // when the process cwd happened to hold a package.json, profileDirOf
+  // silently returned '.' as the profile directory and subsequent patch
+  // writes landed in whatever project the host was started from.
+  const { profileDirOf } = await import(new URL('../lib/patch-utils.js', import.meta.url).href)
+  assert.throws(() => profileDirOf(undefined), /profileDirUnavailable/, 'a missing anchor is the named error')
+  assert.throws(() => profileDirOf(null), /profileDirUnavailable/, 'a null anchor is the named error')
+  assert.throws(() => profileDirOf(42), /profileDirUnavailable/, 'a non-string anchor is the named error')
+  assert.throws(() => profileDirOf('   '), /profileDirUnavailable/, 'a blank anchor is the named error')
+  assert.throws(() => profileDirOf(''), /profileDirUnavailable/, 'an empty anchor is the named error')
+
+  // (a) apply() on a ctx with NO baseUrl must not throw, and the typert
+  // surface must register IN FULL — the shape the mountSurface comment promises.
+  const noBaseRegistrations = []
+  const noBaseCtx = {
+    logger: { info: () => {}, warn: () => {}, error: () => {} },
+    // deliberately NO baseUrl — the CLI/headless shape this contract exists for
+    provided: {},
+    provide: function (key, service) { this.provided[key] = service },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') globalEffectDisposers.push(d); return d },
+    get: function (name) { return this[name] },
+    on: () => () => {},
+    commands: { register: () => () => {} },
+    // Own collector: the registry emulated at the top of this script admits one
+    // registration per package per process, and the earlier mount already took it.
+    typert: { register: (descriptor) => { noBaseRegistrations.push(descriptor); return () => {} } },
+    workspaceRegistry: { list: () => [], archivedSessionIds: [], unarchiveSession: async () => {} },
+    sessionPersistence: { list: async () => [], stat: async () => undefined, open: async () => ({ read: async () => [], close: async () => {} }) },
+    subagents: { list: () => [] },
+  }
+  assert.doesNotThrow(() => apply(noBaseCtx), 'a mount without baseUrl must not throw (the mountSurface lazy contract)')
+  assert.equal(noBaseRegistrations.length, 1, 'the baseUrl-less mount still registers one descriptor')
+  assert.deepEqual(
+    [...new Set(noBaseRegistrations[0].invocations.map((i) => i.namespace))].sort(),
+    ['commandHookAdmin', 'cronAdmin', 'fsAdmin', 'mcpAdmin', 'overlayAdmin', 'pluginAdmin', 'projectAdmin', 'sessionAdmin', 'webhookAdmin', 'workflowAdmin', 'workspaceAdmin'],
+    'the baseUrl-less mount registers the FULL eleven-namespace surface',
+  )
+
+  // (b) the first profile-dependent RPC reports the named gap instead of
+  // crashing: the thrown named error propagates exactly like the seam-missing
+  // requireSeam errors do (typert gateway → error envelope → client toast).
+  await assert.rejects(() => noBaseCtx.provided.overlayAdmin.status(), /profileDirUnavailable/, 'overlayAdmin.status reports the named gap')
+  await assert.rejects(() => noBaseCtx.provided.pluginAdmin.list(), /profileDirUnavailable/, 'pluginAdmin.list reports the named gap')
+  await assert.rejects(() => noBaseCtx.provided.mcpAdmin.list(), /profileDirUnavailable/, 'mcpAdmin.list reports the named gap')
+  await assert.rejects(async () => noBaseCtx.provided.commandHookAdmin.listHooks(), /profileDirUnavailable/, 'commandHookAdmin.listHooks reports the named gap')
+  // webhookAdmin's LIST reads profileDir best-effort (a swallowed probe: the
+  // rules list itself never needed the profile) — the WRITE path is what must
+  // report the named gap.
+  await assert.rejects(() => noBaseCtx.provided.webhookAdmin.runtimeInstall(), /profileDirUnavailable/, 'webhookAdmin.runtimeInstall reports the named gap')
+}
+
 // Release every mounted command-hook fs.watch before removing the temp
 // home, and restore the developer's real DSH_HOME.
 for (const dispose of globalEffectDisposers) {
@@ -3802,7 +4080,7 @@ delete process.env.DSH_HOME
 const pkg = JSON.parse(readFileSync(join(here, '../package.json'), 'utf8'))
 assert.equal(pkg.name, 'dsh-plugin-admin')
 
-console.log('host-check OK: targeted detach on delete; derived-layout log removal; standard-layout fail-loud; unmaterialized no-op; archived-set cleanup; JSON-safe workspace mapping; operand allowlist; localSpecPath classification; layout encoder vectors; archive existence validation; list() summary-cache reuse + delete eviction; persistence read-failure visibility; registry + persistence mount probes; config row fail-loud; read() wrapper shape + drift visibility; became-live guard; mcpAdmin list/upsert/remove round-trip; concurrent upsert serialization; closeSession handle-capture dispose; no-handle fail-closed; non-live close = delete; usage-ledger retention (deleted session keeps its tokens) + background sweep (records without a dashboard read) + live event observer (short sessions, no read needed) + official tokenUsage projection outranks the log fold (and an all-zero projection does not); pluginAdmin.checkUpdates registry stub + skip rules + registry resolution; commandHookAdmin unified descriptor (11 invocations) + service provided; semver prerelease ordering; yamlScalar inline-comment strip; frontmatter exact closing delimiter; probe env proxy overlay trigger; reconcileBundles keeps bundles whose exports omit ./package.json (prune loop does not excise them, join loop still adds them')
+console.log('host-check OK: targeted detach on delete; derived-layout log removal; standard-layout fail-loud; unmaterialized no-op; archived-set cleanup; JSON-safe workspace mapping; operand allowlist; localSpecPath classification; layout encoder vectors; archive existence validation; list() summary-cache reuse + delete eviction; persistence read-failure visibility; registry + persistence mount probes (deferred to first use); config row fail-loud; read() wrapper shape + drift visibility; became-live guard; mcpAdmin list/upsert/remove round-trip; concurrent upsert serialization; closeSession handle-capture dispose; no-handle fail-closed; non-live close = delete; agents-after-mount lazy capture recovers the online close; usage-ledger retention (deleted session keeps its tokens) + background sweep (records without a dashboard read) + live event observer (short sessions, no read needed) + official tokenUsage projection outranks the log fold (and an all-zero projection does not); pluginAdmin.checkUpdates registry stub + skip rules + registry resolution; commandHookAdmin unified descriptor (11 invocations) + service provided; semver prerelease ordering; yamlScalar inline-comment strip; frontmatter exact closing delimiter; probe env proxy overlay trigger; reconcileBundles keeps bundles whose exports omit ./package.json (prune loop does not excise them, join loop still adds them); platform gate refuses bundles whose dsh.bundle.platforms exclude the running Host (host-same diagnostic); requireSeamMembers passes present non-function members and throws the named error on access to genuinely absent ones; computeFileStats degrades a persistence stat throw to the payload error shape (missing stays false)')
 
 // Exit explicitly once every assertion has passed. A probe above can leave a
 // timer or watcher handle alive (the usage-ledger sweep, a fake registry's

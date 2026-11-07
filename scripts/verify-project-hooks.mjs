@@ -39,7 +39,11 @@
  * 16. sandbox policy: the resolved policy rides every spec (addressed to the
  *     CALLING SESSION), a confining executor without the policy service skips
  *     the event with a warning, and a non-confining executor needs no service —
- *     plus the resolver's own subject/agentless contract.
+ *     plus the resolver's own subject/agentless contract;
+ * 17. working-directory service: with the service mounted the hook workdir,
+ *     payload cwd and project resolution follow the ENSURED live directory
+ *     (host parity — header.cwd is only the creation snapshot); without it,
+ *     header.cwd stays the degradation path.
  *
  * Run: node scripts/verify-project-hooks.mjs
  */
@@ -752,6 +756,60 @@ try {
     const payload = JSON.parse(shell.calls.at(-1).stdin)
     assert.equal(payload.transcript_path, '', 'transcript_path degrades to empty when locate is missing')
     assert.equal(shell.calls.at(-1).command, 'no-locate.sh', 'hook still runs when locate is missing')
+  })
+
+  await check('working-directory service: hooks follow the live directory, not the creation snapshot', async () => {
+    // Host parity (hooks-claude-code runPoint): the official bridge resolves
+    // the hook workdir per event through WorkingDirectoryService.ensure, whose
+    // projection follows a session `cd`. header.cwd is only the creation-time
+    // snapshot — after a cd, this bridge used to keep resolving the OLD
+    // project's config and running the OLD project's hooks while the host ran
+    // the new ones. With the service mounted, the project resolution, the hook
+    // workdir, the payload cwd and CLAUDE_PROJECT_DIR must all follow the
+    // ensured directory; without it, header.cwd stays the degradation path.
+    const movedDir = join(tempRoot, 'moved-project')
+    mkdirSync(join(movedDir, '.agents'), { recursive: true })
+    writeFileSync(join(movedDir, '.agents', 'hooks.json'), JSON.stringify({
+      PreToolUse: [{ matcher: 'Bash', hooks: [{ command: '${CLAUDE_PROJECT_DIR}/moved.sh' }] }],
+    }), 'utf8')
+    const shell = makeShell()
+    const wdCtx = makeStubCtx(shell, null)
+    const ensured = []
+    const baseGet = wdCtx.get
+    wdCtx.get = (name) => (name === 'workingDirectory'
+      ? { ensure: async (agent, signal) => { ensured.push({ agent, signal }); return movedDir } }
+      : baseGet(name))
+    applyProjectHooks(wdCtx, { settings: { projectHooksTrust: 'allow-all' } })
+    // The session's header still points at the OLD project (pre-cd snapshot).
+    const movedAgent = makeAgent('s-moved', projectDir)
+    writeHooks({ PreToolUse: [{ matcher: 'Bash', hooks: [{ command: 'old-project.sh' }] }] })
+    shell.queue({ exitCode: 0, stdout: { text: '' }, stderr: { text: '' } })
+    const movedExec = execOf(movedAgent, 'Bash', {})
+    await wdCtx.listeners.get('tools/pre-execute')(movedExec, async () => ({ kind: 'allow' }))
+    assert.equal(ensured.length, 1, 'the service is asked exactly once per event')
+    assert.equal(ensured[0].agent, movedAgent, 'ensure receives the calling agent')
+    assert.equal(ensured[0].signal, movedExec.signal, 'ensure receives the event cancellation signal')
+    const request = shell.calls.at(-1)
+    assert.equal(request.workdir, movedDir, 'the hook runs in the LIVE directory')
+    assert.equal(request.env.CLAUDE_PROJECT_DIR, movedDir, 'the project root re-resolves from the live directory')
+    const payload = JSON.parse(request.stdin)
+    assert.equal(payload.cwd, movedDir, 'the payload cwd reports the live directory')
+    assert.equal(request.command, `${movedDir}/moved.sh`, "the NEW project's hook config is what runs")
+    assert.ok(!request.command.includes('old-project.sh'), "the OLD project's hooks stay out of the live directory's event")
+  })
+
+  await check('without a working-directory service, header.cwd stays the degradation path', async () => {
+    // The no-service deployments (stub ctx get() answers undefined) must be
+    // byte-identical to the pre-service behavior: hooks run in the header cwd.
+    const shell = makeShell()
+    const plainCtx = makeStubCtx(shell, null)
+    applyProjectHooks(plainCtx, { settings: { projectHooksTrust: 'allow-all' } })
+    const plainAgent = makeAgent('s-plain', projectDir)
+    writeHooks({ PreToolUse: [{ matcher: 'Bash', hooks: [{ command: 'plain.sh' }] }] })
+    shell.queue({ exitCode: 0, stdout: { text: '' }, stderr: { text: '' } })
+    await plainCtx.listeners.get('tools/pre-execute')(execOf(plainAgent, 'Bash', {}), async () => ({ kind: 'allow' }))
+    assert.equal(shell.calls.at(-1).workdir, projectDir, 'header.cwd is the workdir when no service exists')
+    assert.equal(JSON.parse(shell.calls.at(-1).stdin).cwd, projectDir, 'payload cwd stays the header cwd')
   })
 
   await check('the resolved sandbox policy rides every hook spec (session-addressed)', async () => {

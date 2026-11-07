@@ -249,6 +249,109 @@ await checkAsync('failed agent degrades to null, run continues', async () => {
   assert.ok(logs.some((l) => l.kind === 'agent-incomplete' || l.kind === 'step-error'))
 })
 
+await checkAsync('startActivation: a FLAT-spec host (SubagentActivationSpec flattened on main) gets the retry after the nested shape TypeErrors', async () => {
+  // 宿主 master 把 SubagentActivationSpec 打平成任务字段直铺顶层（types.ts
+  // `extends Omit<SubagentStartRequest,'label'|'signal'>`），插件先按发布 tag
+  // dsh-v0.2.2-rc.1 的嵌套形递 `request:`。两侧失败点都在任何子代理创建之前
+  //（打平宿主 index.ts 同步读 spec.parent.id；嵌套宿主同位置读
+  // spec.request.maxDepth），所以「先嵌套、TypeError 后打平重试一次」安全，
+  // 不会双建子代理。这个 fake 只有 startActivation、只按打平契约消费：自然读
+  // spec.parent.id，嵌套形进来就是真宿主那个同步 TypeError（reading 'id'）。
+  const parent = { id: 'parent-1' }
+  const controller = new AbortController()
+  const specs = []
+  const ctx = {
+    get: (key) => {
+      if (key !== 'subagents') return undefined
+      return {
+        startActivation: async (spec) => {
+          specs.push(spec)
+          if (spec.parent.id !== parent.id) throw new Error('unauthorized parent')
+          if (!Array.isArray(spec.prompt) || spec.prompt.length !== 1) throw new Error('bad prompt')
+          return {
+            childId: 'child-1',
+            result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'flat-ok' }] }),
+            dispose: async () => {},
+          }
+        },
+      }
+    },
+  }
+  const { run } = createRunner({ ctx, parent, signal: controller.signal, semaphore: createSemaphore(1) })
+  const { code } = await compileScript(`return agent('hello')`)
+  const value = await run(code, {})
+  assert.equal(value, 'flat-ok', `the flat retry lands (null before the fix), got ${JSON.stringify(value)}`)
+  assert.equal(specs.length, 2, `exactly two attempts: nested first, flat retry second, got ${specs.length}`)
+  assert.ok('request' in specs[0], 'the first attempt rides the nested (published-tag) shape')
+  assert.ok(!('request' in specs[1]), 'the retry spreads the task fields on the top level')
+  assert.equal(specs[1].provider, 'spawn')
+  assert.equal(specs[1].label, 'workflow agent step')
+  assert.equal(specs[1].delivery, 'caller')
+  assert.equal(specs[1].signal, controller.signal)
+  assert.equal(specs[1].parent, parent)
+})
+
+// opts.provider 与 opts.model 是两个命名空间：provider 只选子代理后端（startActivation
+// 的 provider 字段），model 才是模型路由（agentOptions）。同一 opts.provider 曾被双写
+// 进两处——外置后端（claude-code/codex/acp）被 agentOptions 的 capability 检查拒绝、
+// 内置后端的子代理 LLM 路由被污染，两个方向都坏。fake 按 dsh master 的打平 spec 拓扑
+// 消费（嵌套形 TypeError → 打平重试），记录最终形态的 spec。
+function flatSpecHost(parent, specs) {
+  return {
+    get: (/** @type {string} */ key) => {
+      if (key !== 'subagents') return undefined
+      return {
+        startActivation: async (/** @type {any} */ spec) => {
+          specs.push(spec)
+          if (spec.parent.id !== parent.id) throw new Error('unauthorized parent')
+          return {
+            childId: 'child-1',
+            result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'ok' }] }),
+            dispose: async () => {},
+          }
+        },
+      }
+    },
+  }
+}
+
+await checkAsync('opts.provider selects the subagent backend only — it never leaks into agentOptions', async () => {
+  const parent = { id: 'parent-1' }
+  const specs = []
+  const { run } = createRunner({ ctx: flatSpecHost(parent, specs), parent, signal: new AbortController().signal, semaphore: createSemaphore(1) })
+  const { code } = await compileScript(`return agent('p1', { provider: 'claude-code' })`)
+  const value = await run(code, {})
+  assert.equal(value, 'ok')
+  assert.equal(specs.length, 2, 'nested attempt then flat retry (host topology dance)')
+  const spec = specs[1]
+  assert.equal(spec.provider, 'claude-code', 'opts.provider rides the backend-name slot')
+  assert.equal(spec.agentOptions, undefined, 'provider alone constructs no agentOptions')
+})
+
+await checkAsync('opts.model routes via agentOptions and never touches the backend name', async () => {
+  const parent = { id: 'parent-2' }
+  const specs = []
+  const { run } = createRunner({ ctx: flatSpecHost(parent, specs), parent, signal: new AbortController().signal, semaphore: createSemaphore(1) })
+  const { code } = await compileScript(`return agent('p2', { model: 'glm-5' })`)
+  const value = await run(code, {})
+  assert.equal(value, 'ok')
+  const spec = specs[specs.length - 1]
+  assert.equal(spec.provider, 'spawn', 'without provider the default backend stays')
+  assert.deepEqual(spec.agentOptions, { model: 'glm-5' }, 'agentOptions carries ONLY the model')
+})
+
+await checkAsync('provider + model together: backend name and model routing stay in their own namespaces', async () => {
+  const parent = { id: 'parent-3' }
+  const specs = []
+  const { run } = createRunner({ ctx: flatSpecHost(parent, specs), parent, signal: new AbortController().signal, semaphore: createSemaphore(1) })
+  const { code } = await compileScript(`return agent('p3', { provider: 'codex', model: 'glm-5' })`)
+  const value = await run(code, {})
+  assert.equal(value, 'ok')
+  const spec = specs[specs.length - 1]
+  assert.equal(spec.provider, 'codex', 'opts.provider selects the backend')
+  assert.deepEqual(spec.agentOptions, { model: 'glm-5' }, 'the backend name never doubles as a routing key')
+})
+
 check('stepFingerprint never throws on an exotic payload (BigInt / cycle), and stays distinct', () => {
   // 该函数的不变量（同文件 canonicalJson 的注释）：「a fingerprint must never
   // turn a script's own bigint into a crash」。opts 槽早由 canonicalJson 兜住，

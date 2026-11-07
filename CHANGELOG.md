@@ -4,6 +4,53 @@
 
 > 各节里的数量（探针条数 / 脚本个数 / RPC 方法数 / warning 数）是**该轮的快照**，不会随之后的工作回溯修改；要当前值请跑对应命令（`npm test` 的输出逐条列出）。唯一例外是最新一轮（`[Unreleased]` 与最新版本节）的数字，它们应与 HEAD 一致。
 
+## [1.38.1] - 2026-11-07
+
+集中修复版，无新功能：以 deepseek-harness 源码（0.2.2-rc.1 + master 漂移点）为参照系的逐契约交叉审查产出，每条先失败测试后修复，全部由「宿主导出常量 / 类型拓扑」级探针或行为用例钉死。
+
+### Fixed
+
+**P1 级（真宿主上静默失效的主路径）**
+
+- **MCP「已挂载条目编辑热应用」从未生效**（`lib/mcp-admin.js`）：hotApplyMcpEntry 的 fiber 匹配集按包名找（`dsh-mcp-client` / `@deepseek-ai/dsh-mcp-client`），而宿主 registry 的运行时注册名是 mcp-client 包**导出的** `name = 'mcp-client'`（mcp-client/src/index.ts:40，宿主自测钉死）——真宿主上 fibers 恒空，保存已挂载条目永远回落「需重启 dsh」。匹配集补入真名（旧拼写保留兼容按包名注册的老构建），verify 夹具从假名改真名并补双旧拼写兼容用例；`integration-check` 新增「mcp-client `export const name` 必须仍在匹配集内」源码探针，防宿主改名再漂移。
+- **工作流 `agent()` 对上游激活面的形状漂移**（`lib/workflow-engine.js`）：`SubagentActivationSpec` 在 dsh master 已把任务字段从嵌套 `request:` 打平为顶层直铺（`extends Omit<SubagentStartRequest,…>`）；打平运行时读 `spec.parent.id` 收到嵌套 spec 即同步 TypeError，被 `makeAgentCall` 吞成 null——run「正常完成」但全部子代理步骤失败。runAgent 先递嵌套形（所有已发布宿主零行为变化），仅 `TypeError` 时按打平形重试一次（两侧失败点都在任何子代理创建之前，重试不双建）；双败抛合并两侧摘要的错误、非 TypeError 原样上抛。`integration-check` 补「spec 拓扑必须是两种已知形状之一」探针，第三种拓扑 fail-loud 点名 workflow-engine.js；verify-workflow-engine 新增打平宿主 fake（只消费顶层字段、复刻 index.ts:275 的同步 TypeError）。
+
+**数据完整性**
+
+- **hooks 保存不再销毁非 command 条目**（`lib/command-hook-admin.js`）：读取侧原先不过滤 type，宿主桥合法支持的 `{"type":"prompt",…}` 被收编为空 command 条目，此后**任意一次**整文件重建（保存/删除/启停，哪怕针对别的条目）都把它改写成 `{"type":"command","command":""}`——内容销毁，宿主桥还会把空命令当可运行钩子反复执行。外来条目（`type` 为字符串且非 `command`，判据与宿主桥 config.ts:97 同款；无 type 的旧式条目仍按 command 受管）按解析原样随每次重建回写、受管动词对其按不存在拒绝、面板呈只读行（i18n +2）；`HookEntry` 拆 `ManagedHookEntry | ForeignHookEntry` 判别并集，两侧形状都不放松。
+- **用量计量镜像官方 usageOf 口径**（`lib/index.js`、`lib/session-admin.js`）：三处折叠原先只认 `assistant/message` 的 `data.usage`，漏计 `assistant/attempt` 与流内 usage chunk（失败重试的已结算 token，官方口径计入）；新增共享 `usageSampleOf`/`addUsageSample` 逐分支镜像 token-meter `usageOf`。**删除前快照改取权威投影**：`recordUsageBeforeRemoval` 先读 `projectionTokensOf`（此刻 projcache 记录尚未删除，与 list() 同规），折叠值退居回退——观察者保护不再让欠数固化成台账终值。跨页折叠补回退标题（无 title 事件会话删后台账行不再丢失对话名）。`adoptForeignRows` 删行数捷径：双实例共享 `$DSH_HOME` 时他实例只涨计数不增行的更新即时可见。
+- **工作流超预算 args 不再以截断残片回灌执行**（`lib/workflow-runs.js`）：8K 字段预算原先在 start 时就把 args 换成截断 JSON 预览**字符串**，脚本实际执行输入与 amend/resume 继承拿到的都是类型已变的残片（与「回放残片是喂错值」的自述原则矛盾）。现在内存记录持有 caller 活值（执行与同进程继承），预算只施加在落盘序列化边界（截断预览 + `argsTruncated` 旗标）；跨进程 resume/amend 读到旗标且未显式重传时 fail-loud 拒绝静默继承——与对 `outcomeTruncated` 步骤「一律重跑」的态度同款。
+- **`agent()` 的 `opts.provider` 双语义拆分**（`lib/workflow-engine.js`）：同一值原先既当子代理后端名又进 `agentOptions.provider`（模型路由）——上游是两个命名空间，外置后端（claude-code/codex/acp）被 capability 拒绝、有 capability 的内置后端路由被灌入后端名导致首次模型调用失败，显式传值必然失败（改语义零回归）。现在 `opts.provider` 只选后端，`agentOptions` 仅在显式给 `opts.model` 时构造；ARCHITECTURE 工作流节补「provider=子代理后端名、model=模型路由」语义澄清。
+
+**兼容与装载**
+
+- **`engines.dsh` 按宿主同款平面求值**（`lib/peer-compat.js`、`lib/plugin-admin.js`）：新增 `satisfiesPlainDshRange`（无 workspace 替换的共享内核 `evaluateDshRange`），engines 分支改走平面路径——宿主对 engines 不做协议替换（plugin-compatibility.ts:57-61），`engines.dsh: workspace:*`（pnpm publish 只重写依赖不重写 engines）会被启动跳过，插件预检原先却放行，恰在最该拦的方向失灵。peers 求值行为不变。
+- **豁免记录读取对齐宿主三规则**（`lib/peer-compat.js`）：新增 `isCanonicalExactVersion`（逐字镜像宿主 isExactPluginVersion），键名过 `PACKAGE_NAME` 正则、版本列表全 canonical、任一不过**整条丢弃**——原先比宿主宽松（认 `v` 前缀、不校验键），宿主已整体作废的豁免插件仍认有效、面板不再警示，方向违背「保守」承诺。
+- **无 baseUrl 宿主的挂载不再被击穿**（`lib/patch-utils.js` + overlay/mcp/plugin/command-hook/webhook 五模块）：`profileDirOf` 拒绝非路径 anchor 并抛具名 `profileDirUnavailable`（消除「cwd 恰含 package.json 时被静默当 profile 目录、补丁写进用户项目」的象化路径）；五模块的 profileDir 从挂载期急切解析改为首次使用时解析（成功 memoize 一次）——mountSurface 注释承诺的「逐面板降级、绝不整插件不加载」兑现到这条边，任一 profile 依赖型 RPC 以具名错误降级而非整 surface 不注册。
+- **本地路径安装补宿主同款平台门**（`lib/plugin-admin.js`）：`reconcileBundles` 收编前对 `dsh.bundle.platforms` 做 `assertBundlePlatform` 同款判定（语义逐行对照 app-boot bundle-platform.ts），不支持当前平台的不收编并给宿主同文 `bundle activation rejected` 诊断——无 pluginManager 部署（sdk-minimal/headless）经面板装错平台包不再出现「面板已启用、启动期被跳过」的状态劈叉。
+- **项目 hooks 跟随活工作目录**（`lib/project-hooks.js`）：优先 `workingDirectory.ensure(agent, signal)`（宿主官方桥同款，projectRoot 解析、hook workdir、payload `cwd`、`CLAUDE_PROJECT_DIR` 全随新目录），回退 `header.cwd`——会话内 cd 后不再对同一会话执行与官方桥不同的 hook 集。
+- **agents 晚激活不再永久降级**（`lib/index.js`）：agent handle 捕获从挂载期一次性改为 get/delete/size 使用点重探、探到即真装并 memoize——cordis 对 `ctx.inject(['typert'])` 只保证 typert 就绪，agents 先后无保证，原先「typert 先活」的挂载序会让在线会话删除永久要求重启；mount 期两条 seam 探针 warn 延迟到对应命名空间首次 RPC 评估，挂载期误报消除。
+- **seam 栅栏只拦真缺失成员**（`lib/host-seams.js`）：`missing` 判定从「非函数」改为「不存在」（`in`），存在但非函数的成员原样透传（原先被换成抛错函数，与模块自述文档矛盾）、缺失成员不再在 `typeof` 下伪装成函数（防未来 duck-typing 误判齐全）。
+- **streamable-http 探测补 `notifications/initialized`**（`lib/mcp-probe.js`）：HTTP 分支 initialize 应答后补发该通知（无 id POST、202/空体即成功、失败非致命落 `initializedNoticeError` 诊断），与 stdio 分支及真实 SDK 客户端对齐——严格校验会话状态的服务端不再「真实挂载能过、测试连接失败」误导删除。verify-mcp-admin 新增真实 `node:http` fake server 的请求序列断言（initialize → notifications/initialized → ping → tools/list）。
+- **`entryOpenAt` 只认自身键缩进**（`lib/overlay-admin.js`）：改按 `config:` 块「首个自身键缩进定型、更深一律嵌套」规则读取——嵌套更深的同名 `openAt:` 不再被 `startsWith` 宽匹配误读成自身值（状态卡谎报「已启用」、重启后全文检索仍是关的）；verify-overlays 补「嵌套键在前」反例与服务级误报复现。
+
+**客户端**
+
+- **设置导航图标改走宿主一等 slot**（`src/client/impl.js`）：dsh 0.2.2-alpha.3（PR #7624，含于 rc.1）起导航行首 span 变图标容器，原 DOM 衮画的 label 文本反查恒 undefined——四个页面的导航图标静默失效、MutationObserver 全文档空转。新宿主注册 `settings.section.icon` 条目（usage-dashboard / automation + B-6 回退的 4 个 section id，每 id 一个闭包组件，与上游 spec 同构）；老宿主按 slot 声明探测保留 DOM 衮画路径（注册抛错 setTimeout 延迟回退，不在自己的 inject 回调里拆自己的订阅）；图标表删死键 `工作流`、补 B-6 回退行三个图标。verify-menu-injection 新增三类宿主形态的 jsdom 契约钉（新宿主 6 条目精确 + 观察器不装 / 老宿主零 slot 注册 + 老路径仍补画 / 未决定态等声明事件）。
+- **自动化页四个有真实副作用的行按钮 busy 期禁用**（`src/client/panels/automation.js`：🧪 触发测试 / ▶ 立即触发 / webhook 与 cron 的删除确认）——连点不再对目标会话重复注入消息或重复派发任务（create 的 `ok:true` 只是「派发受理」）。**语言切换失败提示**改 `showToast('error', …)`（`src/client/panels/plugins.js`，原先形参错位致浮层显示字面量 "undefined" 且中文文案混进 className）。**`toggleEnabled` 补齐 busyRef single-flight**（对齐同文件其余四个 mutator 的入口卫兵 + 三出口复位，快速连点不再双发 `setEnabled`）。verify-client-hygiene 新增 jsdom 行为钉：连点只发一次 RPC、toast 形状、飞行期行按钮禁用。
+- **命令/钩子页签补 aliveRef 卸载守卫**（`src/client/panels/commands-hooks.js`）：两个页签的 load/act 迟到达应答不再在面板卸载后写状态（对齐 impl.js sectionState kit 的 alive 纪律，React 18 下无害但破坏面板级统一契约）；verify-client-hygiene 以读计数探针钉死（纯 DOM 断言对 React 静默 no-op 无牙）。
+
+**健壮性**
+
+- **run-command 超时 kill 改三级阶梯**（`lib/run-command.js`）：SIGTERM → 1s → SIGKILL → 1s → 兜底以超时结果落定——忽略终止信号的子进程不再让 `fileStats`/`gitDiff` 悬挂超出预算；`settle()` 单漏斗保证 resolve 与三个定时器清理只跑一次，真 close 提前取消阶梯（不向已死可能复用的 pid 衮刀）。两个 fake-child 用例钉死信号序列恰为 `[SIGTERM, SIGKILL]` 与「连 SIGKILL 都忽略的 wedged child」的兜底落定形状。
+- **`computeFileStats` 对 `stat()` 抛错返回载荷级错误形状**（`lib/session-admin.js`）：dock 轮询不再因后端瞬时 I/O 故障崩成 RPC 异常（零计数 + 非空 `error`，`missing` 保持 false——「无法确认」≠「不存在」，与删除路径的诚实契约对齐）。
+- **cron/webhook 的 schema 非法条目每进程告警一次**（`lib/cron-admin.js`、`lib/webhook-triggers.js`）：JSON 损坏有 `.corrupt` 留证而 schema 损坏全静默（cron 任务无声消失、webhook 规则无声改写 steer）的不对称补上可观测——数据行为不变，告警点名条目 id 与原因、重复加载不刷屏。
+- **`nextOccurrence` 加 wall-clock 注入缝并补 DST 回拨用例**（`lib/cron-admin.js`、verify-cron-admin）：可选 `open` factory（调度器调用点零改动）；合成时区（EU 式回拨 03:00→02:00）走完整天，断言回拨小时每个墙钟分钟恰触发一次、零 epoch 重复（1440 次而非 POSIX 的 1500）——「秋令时只投一次」的接受偏差首获机器复核。
+
+**文档纠偏**（均以 harness 源码核实为准）：`opts.cwd` 实已真实生效（宿主自 0.2.x 起 `SubagentStartRequest.cwd` 存在并被 `resolveDirectory` 采纳），workflow-engine 注释与 ARCHITECTURE 改口并注明信任级（agent cwd 不过沙箱围栏，与官方 tool-subagent 暴露面一致）；「官方 create 必须绑定会话、无会话绑定任务无官方路径」过期说法收窄（宿主 target 已支持 `new_once`/`new`，仍成立的差异只剩每任务进程内 timer、停机不补投、cron 语法子集）；会话管理节补删除路径双倍全量 I/O 成本标注（`open(id,'write')` 借锁通道无条件整读解码整份日志，锁通道固有成本）；session-title.js 注释改为测试夹具定位（运行时无调用方，退役留给发布清理）。
+
+计数（以命令输出为准）：`npm test` 仍 41 步；`integration-check` 133 → 135 contracts（两枚源码漂移探针）；i18n 565 → 567；入口包 113.2 KB（150 KB 预算内）。全量 gate 41 步 + `smoke:real-host` 28/28（dsh 0.2.2-rc.1）+ `smoke:degraded-host` 11/11 + `test:matrix` 0 漂移全绿。
+
 ## [1.38.0] - 2026-11-07
 
 ### Changed

@@ -330,11 +330,13 @@ export function ChCommandsTab(props) {
   var confirmHooks = useState(null)
   var confirming = confirmHooks[0]
   var setConfirming = confirmHooks[1]
-  // Unmount guard for the import queue: without it, closing the settings panel
-  // mid-import left `next()` issuing one persistent saveCommand write per
-  // remaining entry — operations the user can no longer see or cancel. Every
-  // other panel guards late async work with kit.alive; this tab predates it
-  // and uses raw useState pairs, so it carries the ref directly.
+  // Unmount guard for late async answers and the import queue: without it,
+  // closing the settings panel mid-import left `next()` issuing one persistent
+  // saveCommand write per remaining entry — operations the user can no longer
+  // see or cancel — and load()/act() wrote list/busy/error state after the
+  // panel was gone. This tab predates the kit.alive discipline and uses raw
+  // useState pairs, so it carries the ref directly; the 钩子 tab below follows
+  // the same pattern.
   var aliveRef = useRef(true)
   useEffect(function () {
     return function () { aliveRef.current = false }
@@ -344,6 +346,7 @@ export function ChCommandsTab(props) {
     setBusy(true)
     call('commandHookAdmin/listCommands', {})
       .then(function (result) {
+        if (!aliveRef.current) return
         setList(unwrap(result))
         // 与 act() 同一清理纪律：不清的话首次失败的红色横幅滞留到下一次
         // act()——列表已更新而错误仍挂着，钩子页的成功 note 还会被压住。
@@ -351,6 +354,7 @@ export function ChCommandsTab(props) {
         setBusy(false)
       })
       .catch(function (e) {
+        if (!aliveRef.current) return
         setError(messageOf(e))
         setBusy(false)
       })
@@ -367,12 +371,14 @@ export function ChCommandsTab(props) {
     setError('')
     promise
       .then(function (result) {
+        if (!aliveRef.current) return
         var value = unwrap(result)
         if (after) after(value)
         setList(value)
         setBusy(false)
       })
       .catch(function (e) {
+        if (!aliveRef.current) return
         setError(messageOf(e))
         setBusy(false)
       })
@@ -533,11 +539,26 @@ export function ChCommandsTab(props) {
 
 /**
  * One hook list row: event + matcher + command, toggle, edit, delete.
+ * Foreign (non-command) entries render as a grayed read-only row with an
+ * explanation instead of any verb.
  * @param {Record<string, any>} props - { hook, busy, onToggle, onEdit, onDelete, confirming, onConfirmDelete, onCancelDelete }.
  * @returns the row element.
  */
 export function ChHookRow(props) {
   var h = props.hook
+  // 外来（非 command）钩子：宿主桥对它们只跳过、不改写，面板同款纪律——
+  // 置灰只读行，不带编辑 / 删除 / 启停动词（宿主对 foreign id 也一律拒绝），
+  // 说明文案讲清楚为什么没有动词。
+  if (h.foreign === true) {
+    return createElement('div', { className: 'chk-row off' },
+      createElement('span', { className: 'chk-event' }, h.event),
+      createElement('div', { className: 'chk-row-main' },
+        createElement('code', { className: 'chk-cmd' }, 'type: ' + h.foreignType),
+        createElement('div', { className: 'chk-meta' },
+          dshT('非 command 钩子（') + h.foreignType + dshT('）：桥不执行、本面板不编辑，保存钩子时原样保留。')),
+      ),
+    )
+  }
   var actions = props.confirming
     ? [
       createElement('button', {
@@ -721,11 +742,20 @@ export function ChHooksTab(props) {
   var confirmHooks = useState(null)
   var confirming = confirmHooks[0]
   var setConfirming = confirmHooks[1]
+  // Unmount guard for late async answers, same as the 命令 tab above:
+  // load()/act() .then/.catch handlers must not write state after the tab is
+  // gone. This tab predates the kit.alive discipline and uses raw useState
+  // pairs, so it carries the ref directly.
+  var aliveRef = useRef(true)
+  useEffect(function () {
+    return function () { aliveRef.current = false }
+  }, [])
 
   function load() {
     setBusy(true)
     call('commandHookAdmin/listHooks', {})
       .then(function (result) {
+        if (!aliveRef.current) return
         setData(unwrap(result))
         // 与 act() 同一清理纪律（同文件命令页签同款）：不清的话首次失败的
         // 红色横幅滞留，且 `note !== '' && error === ''` 的渲染门把后续成功
@@ -734,6 +764,7 @@ export function ChHooksTab(props) {
         setBusy(false)
       })
       .catch(function (e) {
+        if (!aliveRef.current) return
         setError(messageOf(e))
         setBusy(false)
       })
@@ -750,6 +781,7 @@ export function ChHooksTab(props) {
     setError('')
     promise
       .then(function (result) {
+        if (!aliveRef.current) return
         var value = unwrap(result)
         // `after` may return a note override — the default note derives from
         // the reload report, which bridge install/remove payloads don't carry.
@@ -762,6 +794,7 @@ export function ChHooksTab(props) {
         setBusy(false)
       })
       .catch(function (e) {
+        if (!aliveRef.current) return
         setError(messageOf(e))
         setBusy(false)
       })

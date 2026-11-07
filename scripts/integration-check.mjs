@@ -29,6 +29,8 @@ const here = dirname(fileURLToPath(import.meta.url))
 /** The plugin's own client sources: the atom imports live here (see the
  * ui-primitives probe). Resolved in the PLUGIN tree, not the checkout. */
 const PLUGIN_CLIENT_DIR = join(here, '..', 'src', 'client')
+/** The plugin's own lib sources (host-duck-typing mirrors the probes pin). */
+const PLUGIN_LIB_DIR = join(here, '..', 'lib')
 const CHECKOUT = process.env.DSH_CHECKOUT ?? join(here, '..', '..', 'deepseek-harness')
 
 if (!existsSync(join(CHECKOUT, 'package.json'))) {
@@ -554,6 +556,16 @@ const PROBES = [
     file: 'packages/mcp/mcp-client/src/index.ts',
     checks: [
       ['toolCallTimeoutMs/failOnStartupError/reconnect config fields', t => has('toolCallTimeoutMs', 'failOnStartupError', 'reconnect')(t)],
+      // 热应用按 registry 里的 runtime 注册名找 mcp-client fiber，而注册名是包
+      // **导出的** name（`export const name = 'mcp-client'`），不是包名——按包名
+      // 匹配在真宿主上 fibers 恒空。宿主改名 = 本探针先红，先补 lib/mcp-admin.js
+      // hotApplyMcpEntry 的匹配集再升级。
+      ['the exported runtime name stays inside lib/mcp-admin.js\'s fiber match set (drift = update hotApplyMcpEntry)', t => {
+        const m = t.match(/export const name = '([^']+)'/)
+        if (m === null) return false
+        const plugin = readFileSync(join(PLUGIN_LIB_DIR, 'mcp-admin.js'), 'utf8')
+        return plugin.includes(`name !== '${m[1]}'`)
+      }],
     ],
   },
   {
@@ -628,6 +640,15 @@ const PROBES = [
       ['request carries outputSchema + agentOptions (facade opts.schema / opts.model)', t => has('readonly outputSchema?: ObjectJsonSchema', 'readonly agentOptions?: AgentOptions')(blockOf(t, 'export interface SubagentStartRequest'))],
       ['SubagentRun exposes result + dispose()', t => has('readonly result: Promise<SubagentResult>', 'dispose(): Promise<void>')(blockOf(t, 'export interface SubagentRun {'))],
       ["stopReason map keeps 'completed' (non-completed maps to a null step outcome)", t => /completed: 'completed'/.test(blockOf(t, 'export interface SubagentStopReasonMap'))],
+      // runAgent 对 startActivation 先递嵌套形（`request:` 装任务字段）、TypeError
+      // 后按打平形重试——恰好覆盖两种已发布的 spec 拓扑。出现第三种拓扑时两个
+      // 形状都会被新宿主拒绝（两侧失败点都在副作用前，安全，但结果仍是全 null），
+      // 必须响亮失败点名要改哪里。
+      ['SubagentActivationSpec is a KNOWN topology: nested `readonly request:` (≤ 0.2.2-rc.1) OR flattened `extends Omit<SubagentStartRequest` (main) — a third shape means the plugin dual-shape compat in workflow-engine.js is STALE, update runAgent', t => {
+        const block = blockOf(t, 'export interface SubagentActivationSpec')
+        if (block === null) return false
+        return /readonly request:/.test(block) || /extends Omit<SubagentStartRequest,/.test(block)
+      }],
     ],
   },
   {
