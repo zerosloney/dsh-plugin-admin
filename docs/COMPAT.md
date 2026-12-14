@@ -1,12 +1,21 @@
 # DSH 兼容矩阵
 
-> **验证基线：dsh 0.2.1-rc.4**（CI pin `deepseek-ai/deepseek-harness@dsh-v0.2.1-rc.4`）；**支持下限：dsh ≥ 0.1.7-rc.2**（CI 的 `seam-matrix` 保留该档作回归哨兵）；**声明上界：< 0.3.0**（`engines.dsh` 的右半，见「版本策略」）· 插件 v1.38.1。
+> **验证基线：dsh 0.3.0-rc.2**（CI pin `deepseek-ai/deepseek-harness@dsh-v0.3.0-rc.2`）；**支持下限：dsh ≥ 0.1.7-rc.2**（CI 的 `seam-matrix` 保留该档作回归哨兵）；**声明上界：< 0.4.0**（`engines.dsh` 的右半，见「版本策略」）· 插件 v1.39.0。
 > 复现：`npm test`（含 `host-check` 与 `integration-check`）；探针指向的 checkout 可用环境变量 `DSH_CHECKOUT` 覆盖（见 `scripts/integration-check.mjs`）。
 >
 > 参数校验现状（Phase D2 已落地）：69 个 wire 挂 `mode: 'strict'`，网关按 `codec.create().parse(value)` 在边界校验；
 > 校验器为零依赖手写（`lib/rpc-schema.js`，4 个 schema：text/boolean/entry/json），
 > 刻意不比服务更严（不枚举 entry 字段），必填/可选为 64/5（`RPC_OPTIONAL_WIRES` + `verify-rpc-schema.mjs` 独立字面量契约）。
 > 包级 `schemas: []` 为空是历史形态，不等于“无校验”。
+
+## 0.3.0 迁移（v1.39.0）
+
+0.3.0 的四处变化落在本插件自己的接缝上，v1.39.0 逐条适配（旧宿主仍走原分支，范围内双形状兼容）：
+
+1. **安装/装载闸门更严**：0.3.0 的 `dsh plugin add` 与启动期装载都按 `engines.dsh` 裁决，旧上界 `<0.3.0-0` 直接拒装。上界抬到 `<0.4.0-0`（0.3.0-rc.2 已实测：组合、装载、客户端产物、15 个 RPC 端点、写路径与真实浏览器渲染全绿）。
+2. **投影缓存读取面改名**：`sessionProjectionCache.cachedSnapshot(header)` 已由 `sessionProjections.getProjectionsFromCache(header, keys?, options?)` 取代（`session-projection-cache` 只留 `checkpointRowsForHeader`）。`lib/session-admin.js` 的 `projectionSnapshotOf` 先读新面、缺失时回退旧面，标题与官方累计 token 不再静默降级为日志折叠。
+3. **WebServer 路由默认要求认证**：`webServer.register` 的 `auth` 默认从「公开」变成 `required`，入站 webhook 没有浏览器 Cookie，必须在注册时声明 `auth: 'anonymous'`（凭据仍是每条规则自己的 secret，端点内部时序安全比对）；0.3.0 之前的宿主忽略该字段。
+4. **`settings.plugins.tab` slot 移除**：0.3.0 删掉了 Settings → 内置插件页与该 slot（插件页改到侧边栏，slot 为 `plugins.tab` / `plugins.item` / `plugins.bundle.config`）。插件原有的 B-6 规划器本就按「声明了才用、否则落到 `settings.section`」工作，因此在 0.3.0 上自动降级为 5 个设置页；`扩展插件` 面板继续按 `sidebar.panellist` 的 `plugins` 信号让位给官方插件页。
 
 ## 怎么读这张表
 
@@ -16,9 +25,9 @@
 
 ## 矩阵
 
-| 面板 / 能力 | 官方对应（0.2.1-rc.4） | 本插件策略 | 机制 | 验证 |
+| 面板 / 能力 | 官方对应（0.3.0-rc.2） | 本插件策略 | 机制 | 验证 |
 |---|---|---|---|---|
-| 扩展插件（装/卸/启停/更新） | `ui-plugin-manager` + `ui-settings-plugin-inventory` + `pluginManager` remote | **让位** | profile `cordis.patch.yml` + pnpm 编排 | integration-check |
+| 扩展插件（装/卸/启停/更新） | `ui-plugin-manager`（0.3.0 起是侧边栏「插件」页，slot 为 `plugins.tab` / `plugins.item` / `plugins.bundle.config`）+ `pluginManager` remote（`ui-settings-plugin-inventory` 与其 `settings.plugins.tab` 已移除） | **让位** | profile `cordis.patch.yml` + pnpm 编排 | integration-check |
 | MCP 服务器 | 仅宿主 `mcp-client`，无 UI | **独占** | profile patch row + ⚠ `fiber.update(config, true)` 热应用 | host-check / verify-mcp-cache |
 | 命令（文件化 CRUD） | `ui-commands`（客户端命令 API，非文件管理） | 增量 | `ctx.commands` + `$DSH_HOME/commands` + fs.watch | verify-command-hooks |
 | 钩子（hooks.json / 双桥） | 宿主 hooks + claude-code / codex 桥（无 UI） | **独占** | `hooks.json` + patch 行 + ⚠ `fiber.update` | verify-hooks-codex-bridge |
@@ -49,10 +58,10 @@ npm test
 
 # 多版本矩阵：逗号/分号分隔；隐式回退时没有 dsh 的目录记为 SKIP（不算失败），
 # 任何一个存在的 checkout 契约漂移则整体失败。
-DSH_CHECKOUTS="D:/dsh/0.2.1-rc.4, D:/dsh/next" npm run test:matrix
+DSH_CHECKOUTS="D:/dsh/0.3.0-rc.2, D:/dsh/next" npm run test:matrix
 ```
 
-**CI 里两者都不是可跳过的**：`.github/workflows/ci.yml` 的 `test` 作业先 `actions/checkout` 一个 pin 住的 dsh（`deepseek-ai/deepseek-harness@dsh-v0.2.1-rc.4`，公开仓库、`fetch-depth: 1`、不安装不构建）并把路径交给 `DSH_CHECKOUT`；`seam-matrix` 作业再 checkout **三档**——验证基线 `0.2.1-rc.4`、支持下限 `0.1.7-rc.2`（回归哨兵：基线证明插件在用户当前版本上可用，这一档证明它在**声明承诺支持的最老版本**上仍可用，只有下限本身移动时才删）、以及 `master` 预警行（例行重构应当通过，契约变化必须先在这里响）。**CI 下没有 checkout 就是失败** —— 跳过接缝契约探针与全部通过会打印同样的绿灯，那正是上游漂移能溜进发布的路径。
+**CI 里两者都不是可跳过的**：`.github/workflows/ci.yml` 的 `test` 作业先 `actions/checkout` 一个 pin 住的 dsh（`deepseek-ai/deepseek-harness@dsh-v0.3.0-rc.2`，公开仓库、`fetch-depth: 1`、不安装不构建）并把路径交给 `DSH_CHECKOUT`；`seam-matrix` 作业再 checkout **三档**——验证基线 `0.3.0-rc.2`、支持下限 `0.1.7-rc.2`（回归哨兵：基线证明插件在用户当前版本上可用，这一档证明它在**声明承诺支持的最老版本**上仍可用，只有下限本身移动时才删）、以及 `master` 预警行（例行重构应当通过，契约变化必须先在这里响）。**CI 下没有 checkout 就是失败** —— 跳过接缝契约探针与全部通过会打印同样的绿灯，那正是上游漂移能溜进发布的路径。
 
 矩阵当前覆盖的契约数以 `integration-check` 实际输出为准（历史快照曾为 93/112/124），其中与插件自身最新能力直接相关的几条：
 
@@ -88,9 +97,9 @@ DSH_CHECKOUTS="D:/dsh/0.2.1-rc.4, D:/dsh/next" npm run test:matrix
 另一类：官方 provider 页只配置官方 provider，而插件做的是「provider 装卸切换」，
 所以改为保留并在日志里说明重叠。
 
-| 面板 | 官方对应（0.2.1-rc.4） | 探测信号（客户端） | `scope` | 当前结论 |
+| 面板 | 官方对应（0.3.0-rc.2） | 探测信号（客户端） | `scope` | 当前结论 |
 |---|---|---|---|---|
-| 扩展插件 | 插件侧边栏页 `ui-plugin-manager` + 插件列表页签 `ui-settings-plugin-inventory` | `sidebar.panellist` 有 id `plugins`，或 `settings.plugins.tab` 有 id `all` | `panel` | **让位**（探测命中即不注册；装/卸/启停四个动词与官方页相同） |
+| 扩展插件 | 插件侧边栏页 `ui-plugin-manager`（0.3.0 起 Settings 内的内置插件页签已移除） | `sidebar.panellist` 有 id `plugins`（0.2.x 还可命中 `settings.plugins.tab` 的 id `all`，该 slot 在 0.3.0 已删除，信号随之恒不命中） | `panel` | **让位**（探测命中即不注册；装/卸/启停四个动词与官方页相同） |
 | MCP 服务器 | 无（仅宿主 `mcp-client`） | — | `none` | 保留（上游无 client 半） |
 | 命令 | `ui-commands`（客户端命令 API） | — | `none` | 保留（文件化管理无官方页） |
 | 钩子 | 无 UI | — | `none` | 保留 |
@@ -98,7 +107,7 @@ DSH_CHECKOUTS="D:/dsh/0.2.1-rc.4, D:/dsh/next" npm run test:matrix
 | 自动化 | `ui-schedule`（宿主级任务页 + cron 编辑） | `sidebar.panellist` 有 id `schedules` | `tabs`（`cron`） | **仅让出「定时任务」页签**；Webhook 与工作流保留 |
 | 待办清单 | `ui-conversation` TodoPanel（`conversation.input.dock` id `todo`） | `conversation.input.dock` 有 id `todo` | `panel` | **让位**（同一 dock 位放两份待办就是重复） |
 
-**已实现的探测（3 行）**：扩展插件、自动化、待办清单——每一条都读**上游源码里真实注册的 slot id**（`ui-plugin-manager` 的 `sidebar.panellist`/`plugins`、`ui-settings-plugin-inventory` 的 `settings.plugins.tab`/`all`、`ui-schedule` 的 `sidebar.panellist`/`schedules`、`ui-conversation` 的 `conversation.input.dock`/`todo`），并都有注释标明 file:line，便于上游重构时按图索骥。**探测为真不等于让位**——上表最后两列分开，正是因为三个真探测里只有**两个**会真正退场：`extensions`（`panel`）与 `todo`（`panel`）；`automation` 只让出一个页签（`tabs`）。（历史上的 `webSearch` 探测行随 Web 搜索面板的移除一并删除。）
+**已实现的探测（3 行）**：扩展插件、自动化、待办清单——每一条都读**上游源码里真实注册的 slot id**（`ui-plugin-manager` 的 `sidebar.panellist`/`plugins`、`ui-schedule` 的 `sidebar.panellist`/`schedules`、`ui-conversation` 的 `conversation.input.dock`/`todo`），并都有注释标明 file:line，便于上游重构时按图索骥。**探测为真不等于让位**——上表最后两列分开，正是因为三个真探测里只有**两个**会真正退场：`extensions`（`panel`）与 `todo`（`panel`）；`automation` 只让出一个页签（`tabs`）。（历史上的 `webSearch` 探测行随 Web 搜索面板的移除一并删除。）
 
 **探测何时生效（v1.32.0）**：探测读的是 shell 的 slot 列表，而官方面板可能在**本插件 `apply()` 之后**才声明（见上文「客户端 `slots.entries` 装配时点」那行风险）。因此结论不是开机快照：`impl.js` 订阅 `native-coverage.js` 导出的 `COVERAGE_SLOT_KEYS`（由表内每行的 `signals` 派生，导入期校验 `signals` 必须被 `detect()` 真的读到），任一键有声明变动就重算并按需对账。**没有 `signals` 的行会在导入期直接报错**——那正是「结论被冻结」这个 bug 的成因，不允许静默复发。
 
@@ -213,16 +222,16 @@ v1.29.0 的修复轮跳过了「160 处裸色值换 token」，理由是「状�
 
 ## 版本策略
 
-**支持下限：dsh ≥ 0.1.7-rc.2**，**声明上界：dsh < 0.3.0**（**验证基线已升到 0.2.1-rc.4**：CI 主门禁、`host-smoke`、`smoke-published` 与 `seam-early-warning` 都跑基线档，`seam-matrix` 另留下限档作哨兵）。 自 v1.25.0 起不再支持 dsh 0.1.6，这是**已决策**（不再是"待定"）：
+**支持下限：dsh ≥ 0.1.7-rc.2**，**声明上界：dsh < 0.4.0**（**验证基线已升到 0.3.0-rc.2**：CI 主门禁、`host-smoke`、`smoke-published` 与 `seam-early-warning` 都跑基线档，`seam-matrix` 另留下限档作哨兵）。 自 v1.25.0 起不再支持 dsh 0.1.6，这是**已决策**（不再是"待定"）：
 
 **为什么 v1.32.0 才补上界**：`engines.dsh` 一旦存在，宿主兼容闸门就「it decides alone」
 （`packages/boot/app-boot/src/plugin-compatibility.ts:55-60`：有 `engines.dsh` 则独自裁决、忽略 peerDependencies）。
 v1.29.0 之前这个字段根本不存在，于是闸门永远放行；v1.29.0 补了 `>=0.1.7-rc.2`，但没有上界 ——
 一个硬依赖 25 个宿主服务面与 6 条客户端 slot 契约的插件，在 0.3 / 1.0 上也会被放行，而跨 minor 必然漂移。
-现在写成 `>=0.1.7-rc.2 <0.3.0`：左端是**实测过的**最老版本，右端是**尚未验证**的第一个 minor。
-上界只在验证推进时才抬（例如基线搬到 0.3 并跑通后改成 `<0.4.0`），不提前放开。
+现在写成 `>=0.1.7-rc.2 <0.4.0-0`：左端是**实测过的**最老版本，右端是**尚未验证**的第一个 minor。
+上界只在验证推进时才抬 —— v1.39.0 正是这条规则的一次执行（基线搬到 0.3.0-rc.2 并跑通后，上界从 `<0.3.0-0` 抬到 `<0.4.0-0`），不提前放开。
 
 - 客户端直接静态引用平台共享模块（`@deepseek-ai/dsh-client-ui-primitives` / `-ui-slots` / `-client-store`，见 `scripts/build-client.mjs` 的 `PLATFORM_BASELINE`）与 `ctx.locale` 服务：0.1.6 的宿主模块表里没有这些 seed，缺一项就是**整包加载失败**，而不是降级。既然实现里已经没有 0.1.6 的回落分支，"继续支持 0.1.6"就只是一句与代码不符的承诺，本次把口径改成事实。
 - 保留的"先探测、后降级"分支（如 `agentPresets.acquireScope` → `standingKeyFor`、`fiber.update` 能力探测、`workspaceRegistry.unarchiveSession` 的缺失告警）是**同一范围内的防御性探测**（0.1.7 的 rc 与正式版之间、以及未来版本删动词时用），不是 0.1.6 支持。
 - 升级一台 0.1.6 的宿主前请先升 dsh；插件在 0.1.6 上的失败模式是"客户端整包不加载"，不会有半可用状态。
-- CI 矩阵**已落地**（`.github/workflows/ci.yml`）：`test` 作业对 `dsh-v0.2.1-rc.4` 跑完整 `npm test`（含接缝契约探针，无 checkout 即失败），`seam-matrix` 作业对 `dsh-v0.2.1-rc.4`、`dsh-v0.1.7-rc.2`（支持下限哨兵）与 `master` 三档跑 `npm run test:matrix`。加一档新版本只需往 `DSH_CHECKOUTS` 里加路径。当前探针数为 `integration-check` 实际输出为准（历史快照曾为 93/112/124，新增探针只增不改旧数）。
+- CI 矩阵**已落地**（`.github/workflows/ci.yml`）：`test` 作业对 `dsh-v0.3.0-rc.2` 跑完整 `npm test`（含接缝契约探针，无 checkout 即失败），`seam-matrix` 作业对 `dsh-v0.3.0-rc.2`、`dsh-v0.1.7-rc.2`（支持下限哨兵）与 `master` 三档跑 `npm run test:matrix`。加一档新版本只需往 `DSH_CHECKOUTS` 里加路径。当前探针数为 `integration-check` 实际输出为准（历史快照曾为 93/112/124，新增探针只增不改旧数）。

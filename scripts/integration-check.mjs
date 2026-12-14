@@ -163,7 +163,14 @@ const PROBES = [
     checks: [
       ['SessionHeader block exists', t => blockOf(t, 'export interface SessionHeader') !== null],
       ['SessionHeader carries NO title (display title lives in projections/session-title events)', t => !/readonly title[?:]/.test(blockOf(t, 'export interface SessionHeader'))],
-      ['SessionHeader keeps id/createdAt/cwd/isSeeded/origin/delegationDepth', t => has('readonly id: SessionId', 'readonly createdAt: number', 'readonly cwd?: string', 'readonly isSeeded: boolean', "readonly origin?: 'subagent'", 'readonly delegationDepth?: number')(blockOf(t, 'export interface SessionHeader'))],
+      // `origin` is a NAMED alias on 0.3.0+ (`SessionOrigin`, widened to
+      // subagent | side | rewind) and an inline literal on the 0.2.x baseline;
+      // the plugin only ever compares it, so accept either spelling.
+      ['SessionHeader keeps id/createdAt/cwd/isSeeded/origin/delegationDepth', t => {
+        const block = blockOf(t, 'export interface SessionHeader')
+        return has('readonly id: SessionId', 'readonly createdAt: number', 'readonly cwd?: string', 'readonly isSeeded: boolean', 'readonly delegationDepth?: number')(block)
+          && (block.includes("readonly origin?: 'subagent'") || block.includes('readonly origin?: SessionOrigin'))
+      }],
       ['SESSION_FORMAT_VERSION constant still declared', t => /SESSION_FORMAT_VERSION = \d+/.test(t)],
     ],
   },
@@ -239,7 +246,13 @@ const PROBES = [
         if (block === null) return false
         return /kind: 'deny'/.test(block) && /kind: 'ask'/.test(block) && /reason: string/.test(block)
       }],
-      ['PostToolDecision block carries feedback + additionalContexts', t => has("kind: 'block'; feedback: ContentBlock[]; additionalContexts?: UserMessage[]")(blockOf(t, 'export type PostToolDecision'))],
+      // dsh 0.3.0 inserted `info?: ToolErrorInfo` between `feedback` and
+      // `additionalContexts`. The plugin only builds that branch with those two
+      // fields, so require both and ignore what sits between them.
+      ['PostToolDecision block carries feedback + additionalContexts', t => {
+        const block = blockOf(t, 'export type PostToolDecision')
+        return /kind: 'block';[\s\S]*?feedback: ContentBlock\[\];/.test(block) && block.includes('additionalContexts?: UserMessage[]')
+      }],
       ['ToolExecutionInput exposes name/arguments', t => has('readonly name: string', 'readonly arguments: unknown')(blockOf(t, 'export interface ToolExecutionInput'))],
     ],
   },
@@ -324,32 +337,48 @@ const PROBES = [
     ],
   },
   {
-    id: 'projection-cache checkpoint',
+    id: 'projection-cache read face (display title + token totals)',
+    // The plugin reads a stored Session's cached title and token totals. dsh
+    // 0.2.x served them as `sessionProjectionCache.cachedSnapshot(header)`;
+    // 0.3.0 removed that facade and serves the same checkpoint through
+    // `sessionProjections.getProjectionsFromCache(header, keys?, options?)`.
+    // lib/session-admin.js `projectionSnapshotOf` reads whichever exists, so
+    // the contract this probe pins is: a cache read that takes the stored
+    // SessionHeader, keeps every later parameter optional, and hands back a
+    // `values` map.
+    files: [
+      'packages/session/session-projection/src/index.ts',
+      'packages/session/session-projection-cache/src/index.ts',
+    ],
+    checks: [
+      ['a cache read takes the stored SessionHeader and exposes the values map', () => {
+        const projection = readSource('packages/session/session-projection/src/index.ts') ?? ''
+        const cache = readSource('packages/session/session-projection-cache/src/index.ts') ?? ''
+        const optionalRest = (params) => params.slice(1).every(param => /\?\s*:/.test(param) || param.includes('='))
+        // 0.3.0+: the projection service face. Keys and options are optional,
+        // so the plugin's `(header, keys, options)` call stays type-safe.
+        // paramsOf takes the FIRST occurrence, and this package documents the
+        // call in prose above the method; start at the definition line.
+        const atDefinition = projection.search(/\n\s*getProjectionsFromCache\(/)
+        const modern = atDefinition === -1 ? null : paramsOf(projection.slice(atDefinition), 'getProjectionsFromCache')
+        if (modern !== null && modern.length > 0 && /^header\??\s*:\s*SessionHeader$/.test(modern[0]) && optionalRest(modern)) {
+          return /ProjectionSnapshot\s*\|\s*undefined/.test(projection)
+        }
+        // 0.1.7–0.2.x: the cache service face. A second parameter must remain
+        // the projection-key filter — a re-added event-count cut would change
+        // what the read means even though the call still compiles.
+        const legacy = paramsOf(cache, 'cachedSnapshot')
+        if (legacy === null || legacy.length === 0) return false
+        if (!/^meta\??\s*:\s*SessionHeader$/.test(legacy[0])) return false
+        return optionalRest(legacy)
+          && (legacy.length === 1 || /ProjectionKey|keyof\s+SessionProjectionMap/.test(legacy[1]))
+      }],
+    ],
+  },
+  {
+    id: 'projection-cache checkpoint identity',
     file: 'packages/session/session-projection-cache/src/index.ts',
     checks: [
-      // dsh 0.1.7 dropped the inheritedEventCount cut parameter; 0.2.1 renamed
-      // and widened the remaining one to `keys?: ProjectionKeySelection`. The
-      // plugin's title lookup calls `cachedSnapshot(header)` with NO second
-      // argument (lib/session-admin.js:1025), so the load-bearing contract is
-      // CALL COMPATIBILITY, not the literal parameter text: the first parameter
-      // is still the session header and everything after it is optional.
-      ['cachedSnapshot(meta, keys?) — the plugin\'s one-argument call stays valid', t => {
-        const params = paramsOf(t, 'cachedSnapshot')
-        if (params === null || params.length === 0) return false
-        if (!/^meta\??\s*:\s*SessionHeader$/.test(params[0])) return false
-        // A parameter after `meta` must be optional (or defaulted) or
-        // `cachedSnapshot(header)` stops type-checking on the next upgrade.
-        const rest = params.slice(1)
-        if (!rest.every(param => /\?\s*:/.test(param) || param.includes('='))) return false
-        // When a second parameter exists it must remain the projection-key
-        // filter: a re-added event-count cut would silently change what
-        // `cachedSnapshot(header)` means even though the call still compiles.
-        // The filter is spelled two ways across releases — the named alias
-        // (`ProjectionKeySelection`) or, on the 0.2.1 baseline, an inline
-        // `readonly Extract<keyof SessionProjectionMap, string>[]` — so match
-        // the SEMANTIC (a projection-key selection), not one spelling of it.
-        return rest.length === 0 || /ProjectionKey|keyof\s+SessionProjectionMap/.test(rest[0])
-      }],
       ['identityOf only rejects non-zero cut on unseeded headers', t => /!header\.isSeeded && cut !== 0/.test(t)],
     ],
   },
@@ -498,7 +527,13 @@ const PROBES = [
     checks: [
       ['SandboxPolicyRequest carries an optional session', t => has('session?: Session', 'mode?: SandboxMode')(blockOf(t, 'export interface SandboxPolicyRequest'))],
       ['resolve(request = {}) stays callable without a session (agentless fallback)', t => t.includes('resolve(request: SandboxPolicyRequest = {}): SandboxExecutionPolicy {')],
-      ['the session cwd becomes the workspace boundary', t => t.includes('session?.header.cwd ?? this.workspaceRoot')],
+      // The boundary is still the calling session's directory, but 0.3.0 asks
+      // the working-directory service first (a Session can be moved) and only
+      // then falls back to the header cwd; the pre-0.3.0 spelling read the
+      // header alone. Either order keeps the plugin's per-call policy read
+      // confined to the calling session.
+      ['the session cwd becomes the workspace boundary', t => t.includes('session?.header.cwd ?? this.workspaceRoot')
+        || t.includes("this.ctx.get('workingDirectory')?.get(session) ?? session.header.cwd")],
     ],
   },
   {
@@ -684,7 +719,9 @@ const PROBES = [
     id: 'slots service runtime (client)',
     // Phase E reads ctx.slots.entries() to decide which panels the official UI
     // has taken over. If this signature moves, auto-yield silently stops firing.
-    file: 'packages/client/ui-slots/src/index.ts',
+    // 0.3.0 made ui-slots a dynamic plugin package: the runtime lives in the
+    // `/client` subpath, and the package root is an empty Host entry.
+    files: ['packages/client/ui-slots/src/client/index.ts', 'packages/client/ui-slots/src/index.ts'],
     checks: [
       ['entries(key) returns the stored entries', t => t.includes('entries(key: string): readonly StoredEntry[] {')],
       ['StoredEntry carries its registration options', t => t.includes('entries: readonly StoredEntry[]')],
@@ -708,7 +745,10 @@ const PROBES = [
     file: 'packages/host/webserver/src/index.ts',
     checks: [
       ['WebRouteKind covers prefix matching', t => t.includes("export type WebRouteKind = 'exact' | 'prefix'")],
-      ['WebRoute handler receives (req, res)', t => t.includes('handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>')],
+      // 0.3.0 appends the admitted Peer as an optional third parameter (and
+      // makes the handler async-capable); a two-parameter handler still
+      // satisfies the type, which is what the plugin's prefix route is.
+      ['WebRoute handler receives (req, res[, peer])', t => /handler: \(req: IncomingMessage, res: ServerResponse(?:, peer\?: PeerScope)?\) => void(?:\s*\|\s*Promise<void>)?/.test(t)],
       // The plugin calls the PUBLIC `register({ kind: 'prefix', path, handler })`
       // and returns the disposer as its cordis effect teardown; it never reads
       // the private tables. 73931626be widened the prefix map's value type to
@@ -734,7 +774,9 @@ const PROBES = [
     // bundle load. So this probe reads OUR OWN import statements and checks every
     // name against the upstream export list — the one drift the harness's stub
     // cannot see.
-    file: 'packages/client/ui-primitives/src/index.ts',
+    // 0.3.0 made ui-primitives a dynamic plugin package: the barrel is the
+    // `/client` subpath and the package root is an empty Host entry.
+    files: ['packages/client/ui-primitives/src/client/index.ts', 'packages/client/ui-primitives/src/index.ts'],
     checks: [
       ['every atom the client sources import is exported upstream', t => {
         const names = new Set()
@@ -762,7 +804,8 @@ const PROBES = [
         // would reject every icon the shell genuinely exports — and the honest
         // fix is to read the barrel, not to drop the icon import.
         for (const m of t.matchAll(/export\s*\*\s*from\s*'([^']+)'/g)) {
-          const barrel = readSource(resolveSpecifier('packages/client/ui-primitives/src/index.ts', m[1]))
+        const barrel = readSource(resolveSpecifier('packages/client/ui-primitives/src/client/index.ts', m[1]))
+          ?? readSource(resolveSpecifier('packages/client/ui-primitives/src/index.ts', m[1]))
           if (barrel === null) continue
           for (const inner of barrel.matchAll(/export\s*(?:const|function|class)\s+([A-Za-z_$][\w$]*)/g)) {
             exported.add(inner[1])
@@ -806,7 +849,10 @@ const PROBES = [
       ['session/disposed delivers the session handle', t => blockOf(t, 'interface Events').includes("'session/disposed'(this: Scoped<Session>, session: Session): void")],
       ['session/event delivers (session, event) — the fold reads both', t => blockOf(t, 'interface Events').includes("'session/event'(this: Scoped<Session>, session: Session, event: SessionEvent): void")],
       ['session/flush is the awaited drain point', t => blockOf(t, 'interface Events').includes("'session/flush'(this: Scoped<Session>, session: Session): Promise<void> | void")],
-      ['Session exposes id + firstLiveSeq + header (what the observer reads)', t => has('readonly id: SessionId', 'readonly firstLiveSeq: SessionLogOffset', 'readonly header: SessionHeader')(t)],
+      // 0.3.0 keeps the `Session` interface in its own module (session.ts) and
+      // the events in the package entry; the fields the observer reads are
+      // unchanged, so read the interface where it lives.
+      ['Session exposes id + firstLiveSeq + header (what the observer reads)', t => has('readonly id: SessionId', 'readonly firstLiveSeq: SessionLogOffset', 'readonly header: SessionHeader')(t + '\n' + (readSource('packages/core/session/src/session.ts') ?? ''))],
     ],
   },
   {
@@ -888,7 +934,8 @@ const PROBES = [
   },
   {
     id: 'slots.register signature + option keys (client panels)',
-    file: 'packages/client/ui-slots/src/index.ts',
+    // Same 0.3.0 layout move as the entries probe above.
+    files: ['packages/client/ui-slots/src/client/index.ts', 'packages/client/ui-slots/src/index.ts'],
     checks: [
       ['register(options, component) returns the entry disposer', t => t.includes('register(options: ErasedOptions, component: unknown): () => void {')],
       ['ErasedOptions keeps the keys the panels pass (name/id/order/inject)', t => has('name: string', 'id?: string | undefined', 'order?: number | undefined', 'inject?: ((...args: any) => Record<string, unknown>) | undefined')(blockOf(t, 'interface ErasedOptions'))],
@@ -909,10 +956,13 @@ const PROBES = [
   {
     id: 'sessions.get(id) liveness probe (host)',
     // lib/session-admin.js asks whether a session id is live before steering it.
-    file: 'packages/core/session/src/index.ts',
+    // 0.3.0 moved the store implementation out of core/session into its own
+    // package; the service key and the lookup result are the contract.
+    files: ['packages/core/session-store/src/index.ts', 'packages/core/session/src/index.ts'],
     checks: [
       ['the service key is sessions', t => t.includes("super(ctx, 'sessions')")],
-      ['get(id) returns the live Session or undefined', t => t.includes('get(id: SessionId): Session | undefined {')],
+      ['get(id) returns the live Session or undefined', t => t.includes('get(id: SessionId): Session | undefined {')
+        || t.includes('get(id: SessionId): SessionInterface | undefined {')],
     ],
   },
   {

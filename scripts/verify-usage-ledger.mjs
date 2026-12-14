@@ -668,6 +668,59 @@ await checkAsync('12g. the pre-removal snapshot takes the authoritative projecti
   assert.equal(row.output, 40, '…same for the other buckets')
 })
 
+// ─── 12h. 0.3.0 的投影读取面（sessionProjections）同样喂快照 ────────────────
+// dsh 0.3.0 删掉了 sessionProjectionCache.cachedSnapshot，改由
+// sessionProjections.getProjectionsFromCache(header, keys, options) 供同一份
+// checkpoint。只认旧面时 0.3.0 上投影静默缺席，快照跌回折叠（1000 而非 5000），
+// 且没有任何报错。这里把新面单独挂上，断言同一组数字与键过滤。
+await checkAsync('12h. the pre-removal snapshot also reads the 0.3.0 projection face', async () => {
+  const { applySessionAdmin } = await import(new URL('../lib/session-admin.js', import.meta.url).href)
+  const events = []
+  for (let i = 0; i < 10; i++) {
+    events.push({ type: 'assistant/message', seq: i, time: 0, data: { usage: { inputTokens: 100, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 } } })
+  }
+  const handle = {
+    read: async (offset, length) => ({ eventState: {}, events: events.slice(offset, offset + length) }),
+    close: async () => {},
+  }
+  const persistence = {
+    stat: async () => ({ header: { id: 'sess-proj-new', cwd: 'E:/proj/fold', createdAt: 1 } }),
+    open: async () => handle,
+  }
+  const path = join(tmp, 'whole-log-projection-new-face.json')
+  const usageLedger = createUsageLedger({ path, enqueue: (op) => Promise.resolve().then(op) })
+  const calls = []
+  const ctx = {
+    logger: { info: () => {}, warn: () => {}, error: () => {} },
+    sessionPersistence: persistence,
+    get: (key) => (key === 'sessionProjections'
+      ? {
+          getProjectionsFromCache: (header, keys, options) => {
+            calls.push({ header, keys, options })
+            return { values: { tokenUsage: { uncachedInputTokens: 5000, outputTokens: 40, cacheReadTokens: 0, cacheWriteTokens: 0 } } }
+          },
+        }
+      : undefined),
+    provide: (key, service) => { ctx.provided ??= {}; ctx.provided[key] = service },
+    provided: {},
+    effect: (fn) => fn(),
+  }
+  applySessionAdmin(ctx, {
+    audit: null,
+    handleCapture: { get: () => undefined, delete: () => {}, size: () => 0, wrapped: false },
+    usageLedger,
+    usage: { drainObservedUsage: async () => {}, observedIds: () => new Set(), snapshotIntervalMs: 0 },
+    cfg: { sessionEventScanCap: 4 },
+  })
+  await ctx.provided.sessionAdmin.deleteSession('sess-proj-new')
+  const row = readUsageLedger(path).find((e) => e.id === 'sess-proj-new')
+  assert.ok(row, 'the delete wrote a ledger row')
+  assert.equal(row.input, 5000, `the 0.3.0 face carries the authoritative projection (5000), not the fold (1000), got ${row.input}`)
+  assert.equal(row.output, 40, '…same for the other buckets')
+  assert.deepEqual(calls[0]?.keys, ['tokenUsage'], 'the read asks for the tokenUsage key only')
+  assert.equal(calls[0]?.options?.acceptLowerFormatVersion, true, 'and accepts a pre-upgrade checkpoint format')
+})
+
 // ─── 12i. 无 title 事件的跨页折叠保留整条日志的回退标题 ────────────────────
 // deriveSessionSummary 只在整份日志无 title 事件时用首条摘要兜底出回退标题；
 // 跨页折叠的页级守卫刻意不落回退标题（不得覆盖真实 title），却没人补整条兜

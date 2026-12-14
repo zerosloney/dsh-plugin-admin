@@ -4,6 +4,23 @@
 
 > 各节里的数量（探针条数 / 脚本个数 / RPC 方法数 / warning 数）是**该轮的快照**，不会随之后的工作回溯修改；要当前值请跑对应命令（`npm test` 的输出逐条列出）。唯一例外是最新一轮（`[Unreleased]` 与最新版本节）的数字，它们应与 HEAD 一致。
 
+## [1.39.0] - 2026-12-14
+
+dsh 0.3.0-rc.2 兼容版：四处上游变化落在本插件自己的接缝上，逐条适配且旧宿主保持原分支（范围内双形状兼容）。验证基线抬到 0.3.0-rc.2，`engines.dsh` 上界随之从 `<0.3.0-0` 抬到 `<0.4.0-0`。
+
+### Fixed
+
+- **0.3.0 的安装闸门直接拒装**（`package.json`）：0.3.0 的 `dsh plugin add` 与启动期装载都按 `engines.dsh` 裁决，旧上界 `<0.3.0-0` 把 0.3.0-rc.2 判为不兼容，插件连安装都过不去（真宿主复现：`FAIL plugin install — … on dsh 0.3.0-rc.2 … to accept the risk, run: dsh plugin allow-version`）。上界改为 `<0.4.0-0`；`verify-peer-compat` 的 floor/ceiling 不变量与 `verify-doc-claims` 的基线一致性同步更新。**不**用版本豁免绕过：豁免是给无法修复的旧包用的，声明修正才是根因修法。
+- **投影缓存读取面在 0.3.0 被移除**（`lib/session-admin.js`）：`sessionProjectionCache.cachedSnapshot(header)` 已由 `sessionProjections.getProjectionsFromCache(header, keys?, options?)` 取代（缓存包只留 `checkpointRowsForHeader`）。新增 `projectionSnapshotOf(header, keys)` 先读新面（带 `acceptLowerFormatVersion: true`，与 dsh 自己的列表视图同款，兼容升级前的旧格式 checkpoint），服务缺失时才回退旧面；`projectionTitleOf` 与官方累计 token 的 `projectionTokensOf` 都改走该 helper。修之前 0.3.0 上标题与 token 会静默降级为「日志折叠」，不报错也没有告警。
+- **入站 webhook 在 0.3.0 默认被认证闸门挡在 401**（`lib/webhook-triggers.js`）：`webServer.register` 的 `auth` 默认从公开变成 `required`，而外部调用方没有浏览器 Cookie。prefix route 显式声明 `auth: 'anonymous'`——凭据仍是每条规则自己的 secret（端点内部时序安全比对 + 失败锁定），0.3.0 之前的宿主忽略该字段。
+- **`settings.plugins.tab` slot 在 0.3.0 整块移除**（`src/client/**` 无改动，判定走既有 B-6 规划器）：0.3.0 删掉 Settings → 内置插件页与该 slot，插件页改到侧边栏（slot 为 `plugins.tab` / `plugins.item` / `plugins.bundle.config`）。规划器按「声明了才用、否则落到 `settings.section`」工作，真宿主实测自动降级为设置页；`扩展插件` 面板继续按 `sidebar.panellist` 的 `plugins` 信号让位给官方插件页（不重复造第二套装/卸）。
+- **接缝探针按 0.3.0 布局与签名校准**（`scripts/integration-check.mjs`）：`ui-slots` / `ui-primitives` 迁到 `/client` 子路径（包根变成空 Host 入口）、`Session` 接口迁到 `core/session/src/session.ts`、`ctx.sessions` 实现迁到 `core/session-store`、投影缓存读取面改名、`SessionHeader.origin` 改成 `SessionOrigin` 别名、`PostToolDecision` 的 block 分支插入 `info?: ToolErrorInfo`、`WebRoute.handler` 追加可选 `peer` 参数、沙箱策略改为先问 working-directory 服务。探针按「迁到哪就读哪 + 两种拼写都接受」改写，旧基线 checkout 与 0.3.0-rc.2 checkout 同一份探针都通过。
+
+### Verified
+
+- `integration-check` 对 dsh 0.3.0-rc.2 源码 checkout 逐契约通过（同一份探针仍对 0.2.2-rc.1 checkout 通过）。
+- `smoke-real-host`（真宿主 + 真浏览器）对 `@deepseek-ai/dsh@0.3.0-rc.2` 全绿：profile 组合、Host 装载、客户端产物按字节下发、15 个只读 RPC 端点全部 `ok:true`、写入路径（JSON store / profile patch / audit）落地、设置面板在真实浏览器渲染。
+
 ## [1.38.1] - 2026-11-07
 
 集中修复版，无新功能：以 deepseek-harness 源码（0.2.2-rc.1 + master 漂移点）为参照系的逐契约交叉审查产出，每条先失败测试后修复，全部由「宿主导出常量 / 类型拓扑」级探针或行为用例钉死。
