@@ -27,6 +27,7 @@ import {
   firstTsFeature,
 } from '../lib/workflow-engine.js'
 import { jsonSafeValue } from '../lib/workflow-realm-shared.js'
+import { resetRuntimeVersionCacheForTests } from '../lib/peer-compat.js'
 
 let failures = 0
 function check(name, fn) {
@@ -222,6 +223,84 @@ await checkAsync('agent(prompt, {schema}) returns structured output', async () =
   const { code } = await compileScript(`return agent('get name', { schema: { type: 'object' } })`)
   const value = await run(code, {})
   assert.deepEqual(value, { name: 'x' })
+})
+
+// dsh 0.4.0 dropped SubagentStartRequest.outputSchema / SubagentResult.structured.
+// A 0.4 host must get the schema as a text contract and the JSON reply parsed back.
+async function withRuntimeVersion(version, fn) {
+  const previous = process.env.DSH_RUNTIME_VERSION
+  process.env.DSH_RUNTIME_VERSION = version
+  resetRuntimeVersionCacheForTests()
+  try { return await fn() } finally {
+    if (previous === undefined) delete process.env.DSH_RUNTIME_VERSION
+    else process.env.DSH_RUNTIME_VERSION = previous
+    resetRuntimeVersionCacheForTests()
+  }
+}
+
+function activationMock(replyText) {
+  const specs = []
+  return {
+    specs,
+    ctx: {
+      get: (key) => {
+        if (key !== 'subagents') return undefined
+        return {
+          startActivation: async (spec) => {
+            specs.push(spec)
+            return {
+              childId: 'child-1',
+              result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: replyText }] }),
+              dispose: async () => {},
+            }
+          },
+        }
+      },
+    },
+  }
+}
+
+await checkAsync('agent(prompt, {schema}) on dsh 0.4 parses fenced JSON from the final text', async () => {
+  await withRuntimeVersion('0.4.0-rc.1', async () => {
+    const { ctx, specs } = activationMock('```json\n{"name":"x"}\n```')
+    const controller = new AbortController()
+    const { run } = createRunner({ ctx, parent: {}, signal: controller.signal, semaphore: createSemaphore(1) })
+    const { code } = await compileScript(`return agent('get name', { schema: { type: 'object', required: ['name'] } })`)
+    const value = await run(code, {})
+    assert.deepEqual(value, { name: 'x' })
+    const request = specs[0].request ?? specs[0]
+    assert.equal(request.outputSchema, undefined, 'a 0.4 host must not receive the removed outputSchema field')
+    assert.match(request.prompt[0].text, /get name/, 'the original prompt is kept')
+    assert.match(request.prompt[0].text, /structured output/, 'the child is told to answer with JSON')
+    assert.match(request.prompt[0].text, /"required":\["name"\]/, 'the schema travels verbatim')
+  })
+})
+
+await checkAsync('agent(prompt, {schema}) on dsh 0.4 extracts JSON wrapped in prose, falls back to text otherwise', async () => {
+  await withRuntimeVersion('0.4.0-rc.1', async () => {
+    const wrapped = activationMock('Here is the result: {"a":[1,2]} — done.')
+    const controller = new AbortController()
+    const { run } = createRunner({ ctx: wrapped.ctx, parent: {}, signal: controller.signal, semaphore: createSemaphore(1) })
+    const { code } = await compileScript(`return agent('list', { schema: { type: 'object' } })`)
+    assert.deepEqual(await run(code, {}), { a: [1, 2] })
+
+    const plain = activationMock('no json here')
+    const { run: runPlain } = createRunner({ ctx: plain.ctx, parent: {}, signal: controller.signal, semaphore: createSemaphore(1) })
+    assert.equal(await runPlain(code, {}), 'no json here', 'an unparseable reply keeps the old text fallback')
+  })
+})
+
+await checkAsync('agent(prompt, {schema}) on dsh 0.3 still sends the native outputSchema request', async () => {
+  await withRuntimeVersion('0.3.0-rc.4', async () => {
+    const { ctx, specs } = activationMock('unused')
+    const controller = new AbortController()
+    const { run } = createRunner({ ctx, parent: {}, signal: controller.signal, semaphore: createSemaphore(1) })
+    const { code } = await compileScript(`return agent('get name', { schema: { type: 'object' } })`)
+    await run(code, {})
+    const request = specs[0].request ?? specs[0]
+    assert.deepEqual(request.outputSchema, { type: 'object' })
+    assert.equal(request.prompt[0].text, 'get name', 'the native path adds no text contract')
+  })
 })
 
 await checkAsync('agent({prompt}) object form normalizes', async () => {

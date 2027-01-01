@@ -423,7 +423,9 @@ const PROBES = [
     // layout); the CONTRACT members are unchanged across both.
     files: ['packages/experimental/webhook/src/types.ts', 'packages/webhook/webhook/src/types.ts'],
     checks: [
-      ["MessageSourceMap webhook member (kind/provider/source/deliveryId/ruleId/form 'notice')", t => has("readonly kind: 'webhook'", "readonly form: 'notice'", 'readonly deliveryId', 'readonly ruleId')(blockOf(t, "declare module '@deepseek-ai/dsh-llm'"))],
+      // 0.4.0 moved the augmentation target to the '@deepseek-ai/dsh-llm/types' subpath;
+      // the member shape is unchanged. Accept both module specifiers, match on the interface.
+      ["MessageSourceMap webhook member (kind/provider/source/deliveryId/ruleId/form 'notice')", t => (t.includes("declare module '@deepseek-ai/dsh-llm/types'") || t.includes("declare module '@deepseek-ai/dsh-llm'")) && has("readonly kind: 'webhook'", "readonly form: 'notice'", 'readonly deliveryId', 'readonly ruleId')(blockOf(t, 'interface MessageSourceMap'))],
     ],
   },
   {
@@ -543,7 +545,14 @@ const PROBES = [
     // now mirrors. If it changes, the parity argument must be revisited.
     file: 'packages/shell/tool-bash/src/index.ts',
     checks: [
-      ['the tool layer resolves the policy per call from the agent session', t => t.includes('sandboxPolicy?.resolve(exec.agent === undefined ? {} : { session: exec.agent.session })')],
+      // 0.4.0 adds the delegation parent's token to the same per-call resolve;
+      // older hosts pass only the agent session. Whitespace-normalized so the
+      // multi-line object literal and the former one-liner both match.
+      ['the tool layer resolves the policy per call from the agent session (and, on 0.4+, the parent token)', t => {
+        const flat = t.replace(/\s+/g, ' ')
+        return flat.includes('sandboxPolicy?.resolve({ ...exec.agent === undefined ? {} : { session: exec.agent.session }, ...exec.parent === undefined ? {} : { parent: exec.parent.token }, })')
+          || t.includes('sandboxPolicy?.resolve(exec.agent === undefined ? {} : { session: exec.agent.session })')
+      }],
       ['a confining executor without ctx.sandboxPolicy fails loud there too', t => t.includes('the mounted bash executor confines but ctx.sandboxPolicy is missing')],
     ],
   },
@@ -672,7 +681,16 @@ const PROBES = [
       // positional start() name. If a provider key ever appears here, reconcile
       // lib/workflow-engine.js runAgent() before shipping.
       ['request.prompt is a ContentBlock array; request.parent is the caller Agent', t => has('readonly prompt: ContentBlock[]', 'readonly parent: Agent')(blockOf(t, 'export interface SubagentStartRequest'))],
-      ['request carries outputSchema + agentOptions (facade opts.schema / opts.model)', t => has('readonly outputSchema?: ObjectJsonSchema', 'readonly agentOptions?: AgentOptions')(blockOf(t, 'export interface SubagentStartRequest'))],
+      // pre-0.4: request carries outputSchema + agentOptions (facade opts.schema / opts.model).
+      // 0.4.0 removed outputSchema/structured; runAgent() emulates opts.schema as a JSON
+      // text contract, so the probe requires agentOptions and checks the removal is paired.
+      ['request carries agentOptions (opts.model); outputSchema is present pre-0.4 or absent with SubagentResult.structured on 0.4+', t => {
+        const request = blockOf(t, 'export interface SubagentStartRequest')
+        if (request === null || !request.includes('readonly agentOptions?: AgentOptions')) return false
+        if (request.includes('readonly outputSchema?: ObjectJsonSchema')) return true
+        const result = blockOf(t, 'export interface SubagentResult')
+        return result !== null && !result.includes('readonly structured?: unknown')
+      }],
       ['SubagentRun exposes result + dispose()', t => has('readonly result: Promise<SubagentResult>', 'dispose(): Promise<void>')(blockOf(t, 'export interface SubagentRun {'))],
       ["stopReason map keeps 'completed' (non-completed maps to a null step outcome)", t => /completed: 'completed'/.test(blockOf(t, 'export interface SubagentStopReasonMap'))],
       // runAgent 对 startActivation 先递嵌套形（`request:` 装任务字段）、TypeError

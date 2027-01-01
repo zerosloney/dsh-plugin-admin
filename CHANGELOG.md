@@ -4,6 +4,20 @@
 
 > 各节里的数量（探针条数 / 脚本个数 / RPC 方法数 / warning 数）是**该轮的快照**，不会随之后的工作回溯修改；要当前值请跑对应命令（`npm test` 的输出逐条列出）。唯一例外是最新一轮（`[Unreleased]` 与最新版本节）的数字，它们应与 HEAD 一致。
 
+## [1.40.0] - 2026-12-27
+
+dsh 0.4.0-rc.1 兼容版：验证基线抬到 0.4.0-rc.1，`engines.dsh` 上界从 `<0.4.0-0` 抬到 `<0.5.0-0`，并适配子代理结构化输出的移除。
+
+### Fixed
+
+- **0.4.0 的安装闸门直接拒装**（`package.json`）：宿主按 `engines.dsh` 裁决，旧上界 `<0.4.0-0` 把 0.4.0-rc.1 判为不兼容（真宿主复现：`FAIL plugin install — … incompatible with dsh 0.4.0-rc.1 … dsh plugin allow-version`，连装载都进不去）。上界改为 `<0.5.0-0`；`smoke-real-host` 对桌面端同款 0.4.0-rc.1 全绿（组合、装载、客户端产物、15 个只读 RPC、写路径、真实浏览器渲染）。**不**用版本豁免绕过。
+- **子代理结构化输出在 0.4.0 被移除**（`lib/workflow-engine.js`）：`SubagentStartRequest.outputSchema` / `SubagentCapabilities.outputSchema` / `SubagentResult.structured` / `structured_output` 工具都已删除，`agent(prompt, { schema })` 在 0.4.0 上原本只会返回纯文本。`runAgent()` 现在在 0.4.0+ 上把 JSON Schema 作为文本契约追加到提示词，并从最终文本里取回 JSON（裸 JSON、围栏代码块、正文包裹的对象/数组）；解析失败退回纯文本（与旧宿主缺少 `structured` 时一致）。0.4.0 之前继续发送原生 `outputSchema`，运行时版本未知时也保留旧形态。`verify-workflow-engine` 73 → 76 checks（新增 0.4 模拟/0.3 原生/退回纯文本三条用例）。
+- **接缝探针随 0.4.0 形状更新**（`scripts/integration-check.mjs`）：webhook 的 `MessageSourceMap` 模块扩充改到 `@deepseek-ai/dsh-llm/types`（成员形状不变，探针新旧模块名都接受）；`tool-bash` 的 `sandboxPolicy.resolve` 调用新增父代理 token（探针按空白归一后接受新旧两种调用形态）；子代理探针核验 `agentOptions` 仍在，且 `outputSchema` 在旧宿主存在、新宿主与 `SubagentResult.structured` 的移除成对。
+
+### Changed
+
+- 验证基线、CI/release 的 dsh pin、`docs/COMPAT.md` 与两份 README 同步到 0.4.0-rc.1；`verify-peer-compat` 的 floor/ceiling 不变量改为接受 0.4.0-rc.1、拒绝 0.5.0-rc.1 与 0.5.0。
+
 ## [1.39.0] - 2026-12-14
 
 dsh 0.3.0-rc.2 兼容版：四处上游变化落在本插件自己的接缝上，逐条适配且旧宿主保持原分支（范围内双形状兼容）。验证基线抬到 0.3.0-rc.2，`engines.dsh` 上界随之从 `<0.3.0-0` 抬到 `<0.4.0-0`。

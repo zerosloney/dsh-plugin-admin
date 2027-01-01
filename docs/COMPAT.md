@@ -1,6 +1,6 @@
 # DSH 兼容矩阵
 
-> **验证基线：dsh 0.3.0-rc.2**（CI pin `deepseek-ai/deepseek-harness@dsh-v0.3.0-rc.2`）；**支持下限：dsh ≥ 0.1.7-rc.2**（CI 的 `seam-matrix` 保留该档作回归哨兵）；**声明上界：< 0.4.0**（`engines.dsh` 的右半，见「版本策略」）· 插件 v1.39.0。
+> **验证基线：dsh 0.4.0-rc.1**（CI pin `deepseek-ai/deepseek-harness@dsh-v0.4.0-rc.1`）；**支持下限：dsh ≥ 0.1.7-rc.2**（CI 的 `seam-matrix` 保留该档作回归哨兵）；**声明上界：< 0.5.0**（`engines.dsh` 的右半，见「版本策略」）· 插件 v1.40.0。
 > 复现：`npm test`（含 `host-check` 与 `integration-check`）；探针指向的 checkout 可用环境变量 `DSH_CHECKOUT` 覆盖（见 `scripts/integration-check.mjs`）。
 >
 > 参数校验现状（Phase D2 已落地）：69 个 wire 挂 `mode: 'strict'`，网关按 `codec.create().parse(value)` 在边界校验；
@@ -17,6 +17,14 @@
 3. **WebServer 路由默认要求认证**：`webServer.register` 的 `auth` 默认从「公开」变成 `required`，入站 webhook 没有浏览器 Cookie，必须在注册时声明 `auth: 'anonymous'`（凭据仍是每条规则自己的 secret，端点内部时序安全比对）；0.3.0 之前的宿主忽略该字段。
 4. **`settings.plugins.tab` slot 移除**：0.3.0 删掉了 Settings → 内置插件页与该 slot（插件页改到侧边栏，slot 为 `plugins.tab` / `plugins.item` / `plugins.bundle.config`）。插件原有的 B-6 规划器本就按「声明了才用、否则落到 `settings.section`」工作，因此在 0.3.0 上自动降级为 5 个设置页；`扩展插件` 面板继续按 `sidebar.panellist` 的 `plugins` 信号让位给官方插件页。
 
+## 0.4.0 迁移（v1.40.0）
+
+0.4.0 的变化落在本插件两条接缝上，v1.40.0 逐条适配（旧宿主仍走原分支，范围内双形状兼容）：
+
+1. **安装/装载闸门再次拒装**：0.4.0 的宿主按 `engines.dsh` 裁决，旧上界 `<0.4.0-0` 把 0.4.0-rc.1 判为不兼容，桌面端真宿主复现 `FAIL plugin install — … incompatible with dsh 0.4.0-rc.1 … dsh plugin allow-version`。上界抬到 `<0.5.0-0`；`smoke-real-host` 跑在桌面端同款 0.4.0-rc.1 上全绿（组合、装载、客户端产物、15 个只读 RPC、写路径、真实浏览器渲染）。
+2. **子代理结构化输出移除**：0.4.0 删除了 `SubagentStartRequest.outputSchema`、`SubagentCapabilities.outputSchema`、`SubagentResult.structured` 与 `structured_output` 工具。`lib/workflow-engine.js` 的 `runAgent()` 在 0.4.0+ 上把 `agent(prompt, { schema })` 的 JSON Schema 作为文本契约追加到提示词，并从子代理最终文本里取回 JSON（裸 JSON、围栏代码块、正文包裹的对象/数组都能取）；解析失败退回纯文本（与旧宿主缺少 `structured` 时一致）。0.4.0 之前的宿主继续发送原生 `outputSchema`，运行时版本未知时也保留旧形态。
+3. **类型声明与探针同步**：webhook 的 `MessageSourceMap` 模块扩充改到 `@deepseek-ai/dsh-llm/types`（成员形状不变）；`tool-bash` 的 `sandboxPolicy.resolve` 调用新增父代理 token（插件自己的 `lib/shell-policy.js` 仍传 `{ session }`，服务端对缺省 parent 保持可选）。`scripts/integration-check.mjs` 两条探针改为新旧形状都接受，子代理探针核验「`agentOptions` 仍在，`outputSchema` 在旧宿主存在、新宿主与 `SubagentResult.structured` 的移除成对」。
+
 ## 怎么读这张表
 
 - **官方对应**：同一能力在该 dsh 版本里是否已有第一方实现（包名取自 `packages/client/*` 与 `packages/*`）。
@@ -25,7 +33,7 @@
 
 ## 矩阵
 
-| 面板 / 能力 | 官方对应（0.3.0-rc.2） | 本插件策略 | 机制 | 验证 |
+| 面板 / 能力 | 官方对应（0.4.0-rc.1） | 本插件策略 | 机制 | 验证 |
 |---|---|---|---|---|
 | 扩展插件（装/卸/启停/更新） | `ui-plugin-manager`（0.3.0 起是侧边栏「插件」页，slot 为 `plugins.tab` / `plugins.item` / `plugins.bundle.config`）+ `pluginManager` remote（`ui-settings-plugin-inventory` 与其 `settings.plugins.tab` 已移除） | **让位** | profile `cordis.patch.yml` + pnpm 编排 | integration-check |
 | MCP 服务器 | 仅宿主 `mcp-client`，无 UI | **独占** | profile patch row + ⚠ `fiber.update(config, true)` 热应用 | host-check / verify-mcp-cache |
@@ -58,10 +66,10 @@ npm test
 
 # 多版本矩阵：逗号/分号分隔；隐式回退时没有 dsh 的目录记为 SKIP（不算失败），
 # 任何一个存在的 checkout 契约漂移则整体失败。
-DSH_CHECKOUTS="D:/dsh/0.3.0-rc.2, D:/dsh/next" npm run test:matrix
+DSH_CHECKOUTS="D:/dsh/0.4.0-rc.1, D:/dsh/next" npm run test:matrix
 ```
 
-**CI 里两者都不是可跳过的**：`.github/workflows/ci.yml` 的 `test` 作业先 `actions/checkout` 一个 pin 住的 dsh（`deepseek-ai/deepseek-harness@dsh-v0.3.0-rc.2`，公开仓库、`fetch-depth: 1`、不安装不构建）并把路径交给 `DSH_CHECKOUT`；`seam-matrix` 作业再 checkout **三档**——验证基线 `0.3.0-rc.2`、支持下限 `0.1.7-rc.2`（回归哨兵：基线证明插件在用户当前版本上可用，这一档证明它在**声明承诺支持的最老版本**上仍可用，只有下限本身移动时才删）、以及 `master` 预警行（例行重构应当通过，契约变化必须先在这里响）。**CI 下没有 checkout 就是失败** —— 跳过接缝契约探针与全部通过会打印同样的绿灯，那正是上游漂移能溜进发布的路径。
+**CI 里两者都不是可跳过的**：`.github/workflows/ci.yml` 的 `test` 作业先 `actions/checkout` 一个 pin 住的 dsh（`deepseek-ai/deepseek-harness@dsh-v0.4.0-rc.1`，公开仓库、`fetch-depth: 1`、不安装不构建）并把路径交给 `DSH_CHECKOUT`；`seam-matrix` 作业再 checkout **三档**——验证基线 `0.4.0-rc.1`、支持下限 `0.1.7-rc.2`（回归哨兵：基线证明插件在用户当前版本上可用，这一档证明它在**声明承诺支持的最老版本**上仍可用，只有下限本身移动时才删）、以及 `master` 预警行（例行重构应当通过，契约变化必须先在这里响）。**CI 下没有 checkout 就是失败** —— 跳过接缝契约探针与全部通过会打印同样的绿灯，那正是上游漂移能溜进发布的路径。
 
 矩阵当前覆盖的契约数以 `integration-check` 实际输出为准（历史快照曾为 93/112/124），其中与插件自身最新能力直接相关的几条：
 
@@ -97,7 +105,7 @@ DSH_CHECKOUTS="D:/dsh/0.3.0-rc.2, D:/dsh/next" npm run test:matrix
 另一类：官方 provider 页只配置官方 provider，而插件做的是「provider 装卸切换」，
 所以改为保留并在日志里说明重叠。
 
-| 面板 | 官方对应（0.3.0-rc.2） | 探测信号（客户端） | `scope` | 当前结论 |
+| 面板 | 官方对应（0.4.0-rc.1） | 探测信号（客户端） | `scope` | 当前结论 |
 |---|---|---|---|---|
 | 扩展插件 | 插件侧边栏页 `ui-plugin-manager`（0.3.0 起 Settings 内的内置插件页签已移除） | `sidebar.panellist` 有 id `plugins`（0.2.x 还可命中 `settings.plugins.tab` 的 id `all`，该 slot 在 0.3.0 已删除，信号随之恒不命中） | `panel` | **让位**（探测命中即不注册；装/卸/启停四个动词与官方页相同） |
 | MCP 服务器 | 无（仅宿主 `mcp-client`） | — | `none` | 保留（上游无 client 半） |
@@ -222,16 +230,16 @@ v1.29.0 的修复轮跳过了「160 处裸色值换 token」，理由是「状�
 
 ## 版本策略
 
-**支持下限：dsh ≥ 0.1.7-rc.2**，**声明上界：dsh < 0.4.0**（**验证基线已升到 0.3.0-rc.2**：CI 主门禁、`host-smoke`、`smoke-published` 与 `seam-early-warning` 都跑基线档，`seam-matrix` 另留下限档作哨兵）。 自 v1.25.0 起不再支持 dsh 0.1.6，这是**已决策**（不再是"待定"）：
+**支持下限：dsh ≥ 0.1.7-rc.2**，**声明上界：dsh < 0.5.0**（**验证基线已升到 0.4.0-rc.1**：CI 主门禁、`host-smoke`、`smoke-published` 与 `seam-early-warning` 都跑基线档，`seam-matrix` 另留下限档作哨兵）。 自 v1.25.0 起不再支持 dsh 0.1.6，这是**已决策**（不再是"待定"）：
 
 **为什么 v1.32.0 才补上界**：`engines.dsh` 一旦存在，宿主兼容闸门就「it decides alone」
 （`packages/boot/app-boot/src/plugin-compatibility.ts:55-60`：有 `engines.dsh` 则独自裁决、忽略 peerDependencies）。
 v1.29.0 之前这个字段根本不存在，于是闸门永远放行；v1.29.0 补了 `>=0.1.7-rc.2`，但没有上界 ——
 一个硬依赖 25 个宿主服务面与 6 条客户端 slot 契约的插件，在 0.3 / 1.0 上也会被放行，而跨 minor 必然漂移。
-现在写成 `>=0.1.7-rc.2 <0.4.0-0`：左端是**实测过的**最老版本，右端是**尚未验证**的第一个 minor。
-上界只在验证推进时才抬 —— v1.39.0 正是这条规则的一次执行（基线搬到 0.3.0-rc.2 并跑通后，上界从 `<0.3.0-0` 抬到 `<0.4.0-0`），不提前放开。
+现在写成 `>=0.1.7-rc.2 <0.5.0-0`：左端是**实测过的**最老版本，右端是**尚未验证**的第一个 minor。
+上界只在验证推进时才抬 —— v1.40.0 正是这条规则的一次执行（基线搬到 0.4.0-rc.1 并跑通后，上界从 `<0.4.0-0` 抬到 `<0.5.0-0`），不提前放开。
 
 - 客户端直接静态引用平台共享模块（`@deepseek-ai/dsh-client-ui-primitives` / `-ui-slots` / `-client-store`，见 `scripts/build-client.mjs` 的 `PLATFORM_BASELINE`）与 `ctx.locale` 服务：0.1.6 的宿主模块表里没有这些 seed，缺一项就是**整包加载失败**，而不是降级。既然实现里已经没有 0.1.6 的回落分支，"继续支持 0.1.6"就只是一句与代码不符的承诺，本次把口径改成事实。
 - 保留的"先探测、后降级"分支（如 `agentPresets.acquireScope` → `standingKeyFor`、`fiber.update` 能力探测、`workspaceRegistry.unarchiveSession` 的缺失告警）是**同一范围内的防御性探测**（0.1.7 的 rc 与正式版之间、以及未来版本删动词时用），不是 0.1.6 支持。
 - 升级一台 0.1.6 的宿主前请先升 dsh；插件在 0.1.6 上的失败模式是"客户端整包不加载"，不会有半可用状态。
-- CI 矩阵**已落地**（`.github/workflows/ci.yml`）：`test` 作业对 `dsh-v0.3.0-rc.2` 跑完整 `npm test`（含接缝契约探针，无 checkout 即失败），`seam-matrix` 作业对 `dsh-v0.3.0-rc.2`、`dsh-v0.1.7-rc.2`（支持下限哨兵）与 `master` 三档跑 `npm run test:matrix`。加一档新版本只需往 `DSH_CHECKOUTS` 里加路径。当前探针数为 `integration-check` 实际输出为准（历史快照曾为 93/112/124，新增探针只增不改旧数）。
+- CI 矩阵**已落地**（`.github/workflows/ci.yml`）：`test` 作业对 `dsh-v0.4.0-rc.1` 跑完整 `npm test`（含接缝契约探针，无 checkout 即失败），`seam-matrix` 作业对 `dsh-v0.4.0-rc.1`、`dsh-v0.1.7-rc.2`（支持下限哨兵）与 `master` 三档跑 `npm run test:matrix`。加一档新版本只需往 `DSH_CHECKOUTS` 里加路径。当前探针数为 `integration-check` 实际输出为准（历史快照曾为 93/112/124，新增探针只增不改旧数）。
